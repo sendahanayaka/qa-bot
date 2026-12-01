@@ -6,7 +6,7 @@ Provides clean terminal output and comprehensive, timestamped file logging.
 import logging
 from pathlib import Path
 import sys
-from typing import Optional
+from typing import Any, Optional
 
 
 class TerminalFormatter(logging.Formatter):
@@ -31,6 +31,7 @@ def setup_logging(
     log_level: str = "INFO",
     log_file: Optional[Path | str] = None,
     console: bool = True,
+    stream: Optional[Any] = None,
 ) -> logging.Logger:
     """Configure root logger for QA Bot with console and file handlers."""
     root_logger = logging.getLogger("qa_bot")
@@ -44,7 +45,7 @@ def setup_logging(
 
     # 1. Console Handler
     if console:
-        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler = logging.StreamHandler(stream or sys.stdout)
         console_handler.setLevel(numeric_level)
         console_formatter = TerminalFormatter()
         console_handler.setFormatter(console_formatter)

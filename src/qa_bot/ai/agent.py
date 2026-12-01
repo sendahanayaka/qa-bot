@@ -169,6 +169,7 @@ class TaskGuidedAgent:
         verified_count = 0
         agent_verified_steps = 0
         last_step_failed = False
+        repeated_failed_counts: Dict[tuple[str, str], int] = {}
         history: List[Dict[str, Any]] = []
         started_monotonic = time.monotonic()
 
@@ -280,15 +281,43 @@ class TaskGuidedAgent:
                         final_status = RunStatus.FAILED
                         break
 
-                # 6. ACT & VERIFY (with bounded retry ONLY for non-consequential actions)
+                # 6. ACT & VERIFY (with bounded retry + fresh observation/semantic fallback ONLY for non-consequential actions)
+                fail_sig = (proposed.action.value, target_desc)
+                if repeated_failed_counts.get(fail_sig, 0) >= 2:
+                    error_summary = (
+                        f"Stopped after repeated failed action '{proposed.action.value}' "
+                        f"on '{target_desc}' with no progress."
+                    )
+                    self.reporter.record_warning(error_summary)
+                    final_status = RunStatus.FAILED
+                    break
+
                 attempts = 1 if consequential else (1 + self.max_retries_per_step)
                 res: Optional[ActionResult] = None
+                action_to_run = proposed
                 for attempt in range(1, attempts + 1):
+                    if self.cancel_event.is_set():
+                        raise AICancelledError("Run cancelled by user or caller.")
                     if attempt > 1:
                         self.reporter.record_recovery(
-                            f"Retrying non-consequential action '{proposed.action.value}' (attempt {attempt}/{attempts})."
+                            f"Refreshing observation and retrying non-consequential action '{proposed.action.value}' (attempt {attempt}/{attempts})."
                         )
-                    res = self._execute_browser_action(proposed)
+                        try:
+                            self.engine.get_dom_snapshot(max_elements=60)
+                        except Exception:
+                            pass
+                        # If stale CSS selector failed to find target, fall back to semantic text/role locator
+                        if (
+                            res is not None
+                            and res.failure_category == FailureCategory.TARGET_NOT_FOUND
+                            and action_to_run.target
+                            and action_to_run.target.selector
+                            and (action_to_run.target.text or action_to_run.target.role)
+                        ):
+                            action_to_run = action_to_run.model_copy(
+                                update={"target": action_to_run.target.model_copy(update={"selector": None})}
+                            )
+                    res = self._execute_browser_action(action_to_run)
                     if res.verification_status != VerificationStatus.FAILED:
                         break
 
@@ -298,8 +327,10 @@ class TaskGuidedAgent:
                     verified_count += 1
                     agent_verified_steps += 1
                     last_step_failed = False
+                    repeated_failed_counts.pop(fail_sig, None)
                 elif res.verification_status == VerificationStatus.FAILED:
                     last_step_failed = True
+                    repeated_failed_counts[fail_sig] = repeated_failed_counts.get(fail_sig, 0) + 1
                 else:
                     last_step_failed = False
 

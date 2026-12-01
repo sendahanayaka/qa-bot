@@ -442,6 +442,15 @@ class BrowserEngine:
         client.send_command("DOM.enable")
         client.send_command("Runtime.enable")
 
+        def _on_js_dialog(_method: str, params: Dict[str, Any]) -> None:
+            dlg_type = str(params.get("type") or "alert")
+            dlg_msg = sanitize_text(str(params.get("message") or ""))[:200]
+            logger.warning("Browser JS dialog opened (%s): %s", dlg_type, dlg_msg)
+            if self.reporter:
+                self.reporter.record_warning(f"Browser {dlg_type} dialog opened: {dlg_msg}")
+
+        client.on_event("Page.javascriptDialogOpening", _on_js_dialog)
+
     def list_targets(self) -> List[BrowserTarget]:
         """List all discoverable browser targets (tabs, pages)."""
         if not self._session_info:
@@ -1772,6 +1781,32 @@ class BrowserEngine:
             data=shot_result.model_dump(),
         )
 
+    def handle_javascript_dialog(self, accept: bool = False, prompt_text: Optional[str] = None) -> ActionResult:
+        """Dismiss or accept an active browser JavaScript alert/confirm/prompt dialog via CDP."""
+        try:
+            client = self._ensure_client()
+            params: Dict[str, Any] = {"accept": bool(accept)}
+            if prompt_text is not None:
+                params["promptText"] = prompt_text
+            client.send_command("Page.handleJavaScriptDialog", params, timeout=5.0)
+            return ActionResult(
+                action="handle_dialog",
+                dispatched=True,
+                executed=True,
+                verification_status=VerificationStatus.VERIFIED,
+                verification_notes=f"JavaScript dialog {'accepted' if accept else 'dismissed'}.",
+            )
+        except Exception as exc:
+            return ActionResult(
+                action="handle_dialog",
+                dispatched=True,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Failed to handle JavaScript dialog.",
+                error_message=str(exc),
+                failure_category=FailureCategory.BROWSER_ENGINE_FAILURE,
+            )
+
     def close(
         self,
         keep_open: bool = False,
@@ -1806,6 +1841,10 @@ class BrowserEngine:
         finally:
             try:
                 self._process_manager.terminate()
+            except Exception as exc:
+                logger.warning("Browser process cleanup failed: %s", exc)
+                if self.reporter:
+                    self.reporter.record_warning(f"Browser cleanup failed: {sanitize_text(str(exc))}")
             finally:
                 self._session_info = None
                 self._session_healthy = False

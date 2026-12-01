@@ -23,6 +23,7 @@ classifiers = [
 dependencies = [
     "click>=8.1.0",
     "httpx>=0.27.0",
+    "mcp>=1.2.0",
     "Pillow>=10.0.0",
     "pydantic>=2.0.0",
     "pytesseract>=0.3.10",
@@ -38,6 +39,7 @@ dev = [
 
 [project.scripts]
 qa-bot = "qa_bot.cli.main:main"
+qa-bot-mcp = "qa_bot.mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/qa_bot"]

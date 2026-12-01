@@ -8,10 +8,13 @@ from qa_bot import __app_name__, __version__
 from qa_bot.cli.browser import browser_group
 from qa_bot.cli.config import config_group
 from qa_bot.cli.desktop import desktop_group
+from qa_bot.cli.history import history_group
+from qa_bot.cli.mcp_cmd import mcp_group
 from qa_bot.cli.reports import reports_group
 from qa_bot.cli.run import run_group
 from qa_bot.cli.scan import scan_group
 from qa_bot.cli.test import test_group
+from qa_bot.cli.workflow import workflow_group
 from qa_bot.config.loader import ConfigurationError, load_config
 from qa_bot.logging.setup import setup_logging
 from qa_bot.paths.manager import AppPaths
@@ -86,6 +89,9 @@ cli.add_command(scan_group)
 cli.add_command(test_group)
 cli.add_command(run_group)
 cli.add_command(reports_group)
+cli.add_command(history_group)
+cli.add_command(workflow_group)
+cli.add_command(mcp_group)
 cli.add_command(config_group)
 
 

@@ -1,32 +1,49 @@
-"""CLI command group for Workflow Replay."""
+"""CLI command group for Workflow Replay (`qa-bot run --workflow ...`)."""
 
 from pathlib import Path
+from typing import Optional
 import click
+
+from qa_bot.cli.workflow import parse_workflow_params, replay_workflow_cmd
+from qa_bot.paths.manager import AppPaths
+from qa_bot.workflows.store import WorkflowStore
 
 
 @click.group(name="run", invoke_without_command=True)
-@click.option("--workflow", "-w", type=click.Path(exists=False), help="Path to a recorded workflow definition file.")
+@click.option("--workflow", "-w", type=click.Path(exists=False), help="Path or ID of a recorded workflow.")
 @click.option("--params", "-p", type=str, help="Parameters to pass to the workflow (key=val or JSON).")
+@click.option("--allow-local", is_flag=True, help="Allow localhost/127.0.0.1 URLs.")
+@click.option("--yes", is_flag=True, help="Auto-approve consequential steps.")
 @click.pass_context
-def run_group(ctx: click.Context, workflow: str | None, params: str | None) -> None:
-    """Workflow Replay: run recorded workflows or automation templates.
-
-    (Workflow Replay execution will be activated in later phases).
-    """
+def run_group(
+    ctx: click.Context,
+    workflow: Optional[str],
+    params: Optional[str],
+    allow_local: bool,
+    yes: bool,
+) -> None:
+    """Workflow Replay: run recorded workflows or automation templates."""
     if ctx.invoked_subcommand is not None:
         return
 
     if not workflow:
-        click.echo("Usage: qa-bot run --workflow <FILE> [OPTIONS]")
+        click.echo("Usage: qa-bot run --workflow <FILE_OR_ID> [OPTIONS]")
         click.echo("Run 'qa-bot run --help' for details.")
         return
 
-    workflow_path = Path(workflow)
-    if not workflow_path.is_file():
-        raise click.BadParameter(f"Workflow file '{workflow}' does not exist.", param_hint="--workflow")
+    paths: AppPaths = ctx.obj.get("paths", AppPaths())
+    store = WorkflowStore(paths.workflows_dir)
+    try:
+        store.load(workflow)
+    except Exception as exc:
+        raise click.BadParameter(str(exc), param_hint="--workflow") from exc
 
-    click.echo(f"Workflow Replay target: {workflow_path.resolve()}")
-    if params:
-        click.echo(f"  Params: {params}")
-    click.echo("\n[Notice] Workflow Replay is scheduled for implementation in later phases.")
-    click.echo("Phase 1 provides the foundational CLI skeleton and data models.")
+    ctx.invoke(
+        replay_workflow_cmd,
+        workflow_id=workflow,
+        params=params,
+        allow_local=allow_local,
+        allow_domain=(),
+        yes=yes,
+        headless=None,
+    )

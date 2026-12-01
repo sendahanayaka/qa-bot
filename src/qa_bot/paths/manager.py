@@ -80,6 +80,26 @@ class AppPaths:
         return self._base_dir / "logs"
 
     @property
+    def history_dir(self) -> Path:
+        """Directory where persistent SQLite execution history is stored."""
+        return self._base_dir / "history"
+
+    @property
+    def history_db_path(self) -> Path:
+        """Path to the persistent SQLite execution history database."""
+        return self.history_dir / "qa_bot_history.sqlite3"
+
+    @property
+    def workflows_dir(self) -> Path:
+        """Directory where saved workflow definitions and versions are stored."""
+        return self._base_dir / "workflows"
+
+    @property
+    def backups_dir(self) -> Path:
+        """Directory where optional SQLite history backups are stored."""
+        return self._base_dir / "backups"
+
+    @property
     def data_dir(self) -> Path:
         """Directory for internal database and cache files."""
         return self._base_dir / "data"
@@ -93,6 +113,9 @@ class AppPaths:
             self.reports_dir,
             self.screenshots_dir,
             self.logs_dir,
+            self.history_dir,
+            self.workflows_dir,
+            self.backups_dir,
             self.data_dir,
         ]:
             directory.mkdir(parents=True, exist_ok=True)

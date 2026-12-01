@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 import click
 
 from qa_bot.config.settings import ReportsConfig
@@ -36,11 +36,13 @@ class RunReporter:
         emit_terminal: bool = True,
         reports_config: Optional[ReportsConfig] = None,
         record: Optional[RunRecord] = None,
+        progress_callback: Optional[Callable[[ExecutionEvent], None]] = None,
     ) -> None:
         self.paths = paths
         self.run_id = run_id or (record.run_id if record else generate_run_id(prefix="browser"))
         self.emit_terminal = emit_terminal
         self.reports_config = reports_config or ReportsConfig()
+        self.progress_callback = progress_callback
 
         self.run_dir = self.paths.get_run_dir(self.run_id, create=True)
         self.run_json_path = self.paths.get_run_json_path(self.run_id)
@@ -121,6 +123,12 @@ class RunReporter:
 
         if terminal_tag:
             self._print_progress(terminal_tag, safe_msg, is_error=is_error)
+
+        if self.progress_callback is not None:
+            try:
+                self.progress_callback(evt)
+            except Exception as exc:
+                logger.debug("Progress callback error ignored: %s", exc)
 
         return evt
 
@@ -283,5 +291,14 @@ class RunReporter:
 
         self.record.report_paths = report_paths
         self.save_run_record()
+
+        # Persist run history to SQLite non-fatally
+        try:
+            from qa_bot.history.db import HistoryStore
+
+            HistoryStore(self.paths.history_db_path).save_run(self.record)
+        except Exception as exc:
+            logger.warning("Failed to persist run '%s' to SQLite history: %s", self.run_id, exc)
+
         self._finalized = True
         return report_paths
