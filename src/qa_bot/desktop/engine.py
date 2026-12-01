@@ -2,7 +2,9 @@
 
 from abc import ABC, abstractmethod
 import ctypes
+from ctypes import wintypes
 from pathlib import Path
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -126,6 +128,100 @@ def _normalize_pywinauto_keys(key_combo: str) -> str:
                 key_part = special_map.get(pl, p.lower() if len(p) == 1 else f"{{{p.upper()}}}")
         return f"{mods}{key_part}"
     return special_map.get(raw.lower(), raw)
+
+
+def _normalize_text_for_compare(value: str) -> str:
+    """Normalize UIA TextPattern trailing carriage returns while preserving exact content."""
+    return value.replace("\r\n", "\n").rstrip("\r\n")
+
+
+def _read_control_text(ctrl: Any, ctrl_type: str) -> Optional[str]:
+    """Read actual text from a UIA control via ValuePattern, TextPattern, or window_text."""
+    try:
+        if hasattr(ctrl, "get_value"):
+            raw_val = ctrl.get_value()
+            if raw_val is not None:
+                return sanitize_text(str(raw_val))[:2000]
+    except Exception:
+        pass
+    try:
+        iface_text = getattr(ctrl, "iface_text", None)
+        if iface_text is not None:
+            doc_range = iface_text.DocumentRange
+            if doc_range is not None:
+                raw_doc = doc_range.GetText(-1)
+                if raw_doc is not None:
+                    return sanitize_text(str(raw_doc))[:2000]
+    except Exception:
+        pass
+    if ctrl_type.lower() in ("edit", "document", "combobox"):
+        try:
+            raw_txt = ctrl.window_text()
+            if raw_txt is not None:
+                return sanitize_text(str(raw_txt))[:2000]
+        except Exception:
+            pass
+    return None
+
+
+def _has_nonempty_selection(ctrl: Any) -> Optional[bool]:
+    """Check UIA TextPattern selection state; returns None if TextPattern is unavailable."""
+    try:
+        iface_text = getattr(ctrl, "iface_text", None)
+        if iface_text is None:
+            return None
+        ranges = iface_text.GetSelection()
+        if not ranges:
+            return False
+        for rng in ranges:
+            txt = rng.GetText(-1)
+            if txt:
+                return True
+        return False
+    except Exception:
+        return None
+
+
+def _send_unicode_text(text: str) -> bool:
+    """Send exact UTF-16 text via Win32 SendInput(KEYEVENTF_UNICODE) without Shift/shortcut parsing."""
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    input_keyboard = 1
+    keyeventf_keyup = 0x0002
+    keyeventf_unicode = 0x0004
+    vk_return = 0x0D
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+    events: List[_INPUT] = []
+    for ch in text:
+        if ch == "\n":
+            events.append(_INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(vk_return, 0, 0, 0, 0))))
+            events.append(_INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(vk_return, 0, keyeventf_keyup, 0, 0))))
+        else:
+            code = ord(ch)
+            events.append(_INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, keyeventf_unicode, 0, 0))))
+            events.append(_INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, keyeventf_unicode | keyeventf_keyup, 0, 0))))
+
+    if not events:
+        return True
+    arr = (_INPUT * len(events))(*events)
+    sent = user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+    return sent == len(events)
 
 
 class DesktopEngineInterface(ABC):
@@ -307,14 +403,7 @@ class WindowsDesktopEngine(DesktopEngineInterface):
         except Exception:
             pass
 
-        val: Optional[str] = None
-        try:
-            if hasattr(ctrl, "get_value"):
-                raw_val = ctrl.get_value()
-                if raw_val is not None:
-                    val = sanitize_text(str(raw_val))[:200]
-        except Exception:
-            pass
+        val = _read_control_text(ctrl, ctrl_type)
 
         bbox = None
         try:
@@ -728,15 +817,58 @@ class WindowsDesktopEngine(DesktopEngineInterface):
             if not ctrl_model.visible or not ctrl_model.enabled:
                 raise DesktopError(f"Control '{ctrl_model.name or ctrl_model.control_type}' is not interactive.")
 
+            used_set_edit = False
             if hasattr(ctrl, "set_edit_text"):
-                ctrl.set_edit_text(text)
-            else:
-                ctrl.click_input()
-                ctrl.type_keys(text, with_spaces=True, set_foreground=True)
+                try:
+                    ctrl.set_edit_text(text)
+                    used_set_edit = True
+                except Exception:
+                    used_set_edit = False
+            if not used_set_edit:
+                if hasattr(ctrl, "set_focus"):
+                    try:
+                        ctrl.set_focus()
+                    except Exception:
+                        ctrl.click_input()
+                else:
+                    ctrl.click_input()
+                time.sleep(0.05)
+                if not _send_unicode_text(text):
+                    ctrl.type_keys(text, with_spaces=True, set_foreground=True)
 
-            time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
+            time.sleep(max(0.08, self.config.action_delay_ms / 1000.0))
             updated = self._wrapper_to_control(ctrl, depth=ctrl_model.depth)
-            verified = (updated.value is not None and text in updated.value) or updated.has_keyboard_focus
+            observed_raw = updated.value
+            expected_norm = _normalize_text_for_compare(text)
+            observed_norm = _normalize_text_for_compare(observed_raw) if observed_raw is not None else None
+
+            if observed_norm is None:
+                ver_status = VerificationStatus.UNCERTAIN
+                ver_notes = f"Dispatched text entry ({masked}), but control does not expose readable text for verification."
+                err_msg = None
+                fail_cat = None
+            elif observed_norm == expected_norm:
+                ver_status = VerificationStatus.VERIFIED
+                ver_notes = f"Entered exact text ({masked}) into '{ctrl_model.name or ctrl_model.control_type}' and verified read-back match."
+                err_msg = None
+                fail_cat = None
+            elif expected_norm and expected_norm in observed_norm:
+                ver_status = VerificationStatus.UNCERTAIN
+                ver_notes = (
+                    f"Entered text ({masked}) appears inside '{ctrl_model.name or ctrl_model.control_type}', "
+                    "but full control content does not exactly match expected text."
+                )
+                err_msg = None
+                fail_cat = None
+            else:
+                ver_status = VerificationStatus.FAILED
+                ver_notes = (
+                    f"Text verification failed on '{ctrl_model.name or ctrl_model.control_type}': "
+                    f"expected {masked}, but observed content did not match."
+                )
+                err_msg = f"Entered text mismatch on '{ctrl_model.name or ctrl_model.control_type}'."
+                fail_cat = FailureCategory.VERIFICATION_FAILURE
+
             res = DesktopActionResult(
                 action="type",
                 engine=EngineType.WINDOWS_DESKTOP,
@@ -746,12 +878,10 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                 window_title=win_info.title,
                 window_handle=win_info.handle,
                 control=updated,
-                verification_status=VerificationStatus.VERIFIED if verified else VerificationStatus.UNCERTAIN,
-                verification_notes=(
-                    f"Entered text ({masked}) into '{ctrl_model.name or ctrl_model.control_type}' and verified state."
-                    if verified
-                    else f"Dispatched text entry ({masked}), but read-back value could not be confirmed."
-                ),
+                verification_status=ver_status,
+                verification_notes=ver_notes,
+                error_message=err_msg,
+                failure_category=fail_cat,
             )
         except ControlNotFoundError as exc:
             res = DesktopActionResult(
@@ -795,8 +925,18 @@ class WindowsDesktopEngine(DesktopEngineInterface):
             send_keys(seq)
             time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
             after_snap = self.inspect_window(handle=win_info.handle, max_depth=3, max_controls=50)
+            selection_verified = False
+            if key.strip().lower() in ("ctrl+a", "^a"):
+                try:
+                    for desc in win.descendants():
+                        if _has_nonempty_selection(desc) is True:
+                            selection_verified = True
+                            break
+                except Exception:
+                    pass
             changed = (
-                after_snap.window.title != before_snap.window.title
+                selection_verified
+                or after_snap.window.title != before_snap.window.title
                 or len(after_snap.controls) != len(before_snap.controls)
                 or [(c.name, c.value, c.has_keyboard_focus) for c in after_snap.controls[:20]]
                 != [(c.name, c.value, c.has_keyboard_focus) for c in before_snap.controls[:20]]

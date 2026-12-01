@@ -331,3 +331,341 @@ def test_cli_desktop_help_and_validation(tmp_path):
     res_bad = runner.invoke(cli, ["--data-dir", str(tmp_path), "desktop", "inspect"])
     assert res_bad.exit_code != 0
     assert "Provide --window-title or --handle" in res_bad.output
+
+
+def test_notepad_like_typing_observation_replan_and_readback_verification(tmp_path):
+    from qa_bot.core.status import FailureCategory
+
+    paths = AppPaths(base_dir=tmp_path / "qa_data")
+    paths.ensure_directories()
+    rep = RunReporter(paths=paths, emit_terminal=False)
+
+    # Simulate a Notepad-like window with a Document/Edit text editor at depth 5
+    editor_ctrl = DesktopControl(
+        control_type="Document",
+        name="Text Editor",
+        automation_id="NotepadTextBox",
+        class_name="RichEditD2DPT",
+        role="Document",
+        visible=True,
+        enabled=True,
+        focusable=True,
+        depth=5,
+        bounding_box=DesktopBoundingBox(x=10, y=60, width=800, height=500),
+    )
+    fake_desktop = MagicMock(spec=DesktopEngineInterface)
+    fake_desktop.select_window.return_value = WindowInfo(
+        handle=202,
+        title="Untitled - Notepad",
+        process_id=888,
+        process_name="Notepad.exe",
+    )
+    fake_desktop.focus_window.return_value = DesktopActionResult(
+        action="focus_window",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="window_title",
+        dispatched=True,
+        executed=True,
+        window_title="Untitled - Notepad",
+        window_handle=202,
+        verification_status=VerificationStatus.VERIFIED,
+        verification_notes="Window 'Untitled - Notepad' focused.",
+    )
+    fake_desktop.inspect_window.return_value = DesktopSnapshot(
+        window=WindowInfo(handle=202, title="Untitled - Notepad", process_id=888, process_name="Notepad.exe"),
+        controls=[
+            DesktopControl(control_type="MenuBar", name="Application", depth=2, visible=True, enabled=True),
+            editor_ctrl,
+        ],
+    )
+    fake_desktop.type_text.return_value = DesktopActionResult(
+        action="type",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=True,
+        executed=True,
+        window_title="Untitled - Notepad",
+        window_handle=202,
+        control=editor_ctrl.model_copy(update={"value": "Hello QA Bot"}),
+        verification_status=VerificationStatus.VERIFIED,
+        verification_notes="Entered text into 'Text Editor' and verified state.",
+    )
+
+    router = HybridEngineRouter(desktop_engine=fake_desktop, reporter=rep)
+    captured_prompts = []
+
+    def fake_complete(sys_p, usr_p):
+        captured_prompts.append(usr_p)
+        if len(captured_prompts) == 1:
+            # First attempt: model forgets target on `type` -> bounded replan must trigger
+            return json.dumps(
+                {
+                    "action": "type",
+                    "reasoning": "Type greeting into editor",
+                    "target": None,
+                    "input_text": "Hello QA Bot",
+                }
+            )
+        if len(captured_prompts) == 2:
+            # Replan: model supplies actual semantic target from text_input_controls / controls
+            return json.dumps(
+                {
+                    "action": "type",
+                    "reasoning": "Type greeting into NotepadTextBox Document control",
+                    "target": {"automation_id": "NotepadTextBox", "control_type": "Document"},
+                    "input_text": "Hello QA Bot",
+                }
+            )
+        return json.dumps(
+            {
+                "action": "finish",
+                "reasoning": "Text entered and verified in Text Editor",
+                "goal_completed": True,
+                "completion_summary": "Typed 'Hello QA Bot' into Text Editor.",
+            }
+        )
+
+    provider = MagicMock(spec=OpenRouterProvider)
+    provider.complete_json.side_effect = fake_complete
+
+    agent = DesktopTaskAgent(
+        desktop_engine=fake_desktop,
+        router=router,
+        provider=provider,
+        safety=SafetyConfig(max_steps_per_run=5, require_approval=True),
+        reporter=rep,
+    )
+    res = agent.run(goal="Type Hello QA Bot into the text editor", window_title="Untitled - Notepad")
+
+    assert res.status == RunStatus.COMPLETED
+    assert res.goal_achieved is True
+    assert res.steps_executed == 1
+    # Verify observation included deeper controls & text_input_controls
+    fake_desktop.inspect_window.assert_called_with(
+        title="Untitled - Notepad",
+        handle=202,
+        max_depth=7,
+        max_controls=150,
+    )
+    assert '"text_input_controls"' in captured_prompts[0]
+    assert "NotepadTextBox" in captured_prompts[0]
+    assert "PREVIOUS RESPONSE FAILED SCHEMA VALIDATION" in captured_prompts[1]
+
+    # Verify type_text was called with semantic target and entered text verified
+    fake_desktop.type_text.assert_called_once()
+    assert fake_desktop.type_text.call_args.args[0] == "Hello QA Bot"
+    assert fake_desktop.type_text.call_args.args[1].automation_id == "NotepadTextBox"
+
+    # Verify window-level focus_window still works cleanly
+    focus_res = router.execute_desktop_action(
+        action="focus_window",
+        target=DesktopTargetSpec(window_title="Untitled - Notepad"),
+    )
+    assert focus_res.verification_status == VerificationStatus.VERIFIED
+
+    # Rejection of `type` without semantic target after bounded replan fails cleanly
+    with pytest.raises(ValueError, match="semantic desktop target"):
+        DesktopProposedAction.model_validate(
+            {"action": "type", "reasoning": "Missing target", "target": None, "input_text": "Hello"}
+        )
+
+    rep_bad = RunReporter(paths=paths, emit_terminal=False)
+    provider_bad = MagicMock(spec=OpenRouterProvider)
+    provider_bad.complete_json.return_value = json.dumps(
+        {"action": "type", "reasoning": "Still missing target", "target": None, "input_text": "Hello"}
+    )
+    agent_bad = DesktopTaskAgent(
+        desktop_engine=fake_desktop,
+        router=HybridEngineRouter(desktop_engine=fake_desktop, reporter=rep_bad),
+        provider=provider_bad,
+        safety=SafetyConfig(max_steps_per_run=3),
+        reporter=rep_bad,
+    )
+    res_bad_agent = agent_bad.run(goal="Type Hello", window_title="Untitled - Notepad")
+    assert res_bad_agent.status == RunStatus.FAILED
+    assert "semantic control target" in res_bad_agent.summary
+
+    # Missing/ambiguous text-entry control returns clear TARGET_NOT_FOUND failure
+    fake_desktop.type_text.return_value = DesktopActionResult(
+        action="type",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=False,
+        executed=False,
+        verification_status=VerificationStatus.FAILED,
+        verification_notes="Target input control not found.",
+        error_message="Ambiguous desktop control match: found 2 controls for control_type='Edit'.",
+        failure_category=FailureCategory.TARGET_NOT_FOUND,
+    )
+    ambig_res = router.execute_desktop_action(
+        action="type",
+        target=DesktopTargetSpec(window_title="Untitled - Notepad", control_type="Edit"),
+        input_text="Hello",
+    )
+    assert ambig_res.verification_status == VerificationStatus.FAILED
+    assert ambig_res.failure_category == FailureCategory.TARGET_NOT_FOUND
+    assert "Ambiguous" in (ambig_res.error_message or "")
+
+
+def test_exact_text_verification_distinguishes_exact_partial_and_mismatch(tmp_path):
+    from qa_bot.core.status import FailureCategory
+    from qa_bot.desktop.engine import WindowsDesktopEngine
+
+    paths = AppPaths(base_dir=tmp_path / "qa_data")
+    paths.ensure_directories()
+    rep = RunReporter(paths=paths, emit_terminal=False)
+    rep.start_run("win://notepad")
+
+    eng = WindowsDesktopEngine(paths=paths, config=DesktopConfig(action_delay_ms=0), reporter=rep)
+
+    def _make_ctrl(readback_val):
+        ctrl = MagicMock()
+        ctrl.is_visible.return_value = True
+        ctrl.is_enabled.return_value = True
+        ctrl.has_keyboard_focus.return_value = True  # Focus alone must NEVER fake VERIFIED
+        ctrl.get_value.return_value = readback_val
+        ctrl.element_info.control_type = "Document"
+        ctrl.element_info.name = "Text editor"
+        ctrl.element_info.automation_id = "NotepadTextBox"
+        ctrl.element_info.class_name = "RichEditD2DPT"
+        ctrl.element_info.handle = 123
+        ctrl.rectangle.return_value = None
+        return ctrl
+
+    win_info = WindowInfo(handle=202, title="Untitled - Notepad", process_id=888)
+
+    # 1. Exact match (with trailing \r\n from UIA TextPattern) -> VERIFIED
+    eng._resolve_single_control = lambda **kw: (_make_ctrl("Hello QA Bot\r\n"), DesktopControl(control_type="Document", name="Text editor", visible=True, enabled=True), win_info)
+    res_exact = eng.type_text("Hello QA Bot", DesktopTargetSpec(name="Text editor", control_type="Document"))
+    assert res_exact.verification_status == VerificationStatus.VERIFIED
+
+    # 2. Mismatch ("Hello tttttt" despite has_keyboard_focus=True) -> FAILED
+    eng._resolve_single_control = lambda **kw: (_make_ctrl("Hello tttttt"), DesktopControl(control_type="Document", name="Text editor", visible=True, enabled=True), win_info)
+    res_mismatch = eng.type_text("Hello QA Bot", DesktopTargetSpec(name="Text editor", control_type="Document"))
+    assert res_mismatch.verification_status == VerificationStatus.FAILED
+    assert res_mismatch.failure_category == FailureCategory.VERIFICATION_FAILURE
+
+    # 3. Partial / appended match -> UNCERTAIN (not VERIFIED)
+    eng._resolve_single_control = lambda **kw: (_make_ctrl("Old text Hello QA Bot"), DesktopControl(control_type="Document", name="Text editor", visible=True, enabled=True), win_info)
+    res_partial = eng.type_text("Hello QA Bot", DesktopTargetSpec(name="Text editor", control_type="Document"))
+    assert res_partial.verification_status == VerificationStatus.UNCERTAIN
+
+
+def test_agent_stops_when_exact_text_already_present_or_ctrl_a_uncertain_or_no_progress(tmp_path):
+    paths = AppPaths(base_dir=tmp_path / "qa_data")
+    paths.ensure_directories()
+
+    editor_ctrl = DesktopControl(
+        control_type="Document",
+        name="Text editor",
+        automation_id="NotepadTextBox",
+        visible=True,
+        enabled=True,
+        value="Hello QA Bot",
+    )
+
+    # 1. Existing matching string causes agent to finish immediately without typing or calling AI/approval
+    rep1 = RunReporter(paths=paths, emit_terminal=False)
+    fake_desktop1 = MagicMock(spec=DesktopEngineInterface)
+    fake_desktop1.select_window.return_value = WindowInfo(handle=202, title="qa-bot-test.txt - Notepad")
+    fake_desktop1.inspect_window.return_value = DesktopSnapshot(
+        window=WindowInfo(handle=202, title="qa-bot-test.txt - Notepad"),
+        controls=[editor_ctrl],
+    )
+    provider1 = MagicMock(spec=OpenRouterProvider)
+    approval1 = MagicMock(return_value=True)
+    agent1 = DesktopTaskAgent(
+        desktop_engine=fake_desktop1,
+        router=HybridEngineRouter(desktop_engine=fake_desktop1, reporter=rep1),
+        provider=provider1,
+        safety=SafetyConfig(max_steps_per_run=5, require_approval=True),
+        reporter=rep1,
+        approval_callback=approval1,
+    )
+    res1 = agent1.run(
+        goal="Type Hello QA Bot into the text editor and verify that the text was entered correctly",
+        window_title="qa-bot-test.txt - Notepad",
+    )
+    assert res1.status == RunStatus.COMPLETED
+    assert res1.goal_achieved is True
+    assert fake_desktop1.type_text.call_count == 0
+    assert provider1.complete_json.call_count == 0
+    assert approval1.call_count == 0
+
+    # 2. Ctrl+A returning UNCERTAIN blocks blind replacement typing when existing text differs
+    rep2 = RunReporter(paths=paths, emit_terminal=False)
+    fake_desktop2 = MagicMock(spec=DesktopEngineInterface)
+    fake_desktop2.select_window.return_value = WindowInfo(handle=202, title="qa-bot-test.txt - Notepad")
+    fake_desktop2.inspect_window.return_value = DesktopSnapshot(
+        window=WindowInfo(handle=202, title="qa-bot-test.txt - Notepad"),
+        controls=[editor_ctrl.model_copy(update={"value": "Hello tttttt"})],
+    )
+    fake_desktop2.press_key.return_value = DesktopActionResult(
+        action="key",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=True,
+        executed=True,
+        verification_status=VerificationStatus.UNCERTAIN,
+        verification_notes="Selection could not be verified.",
+    )
+    provider2 = MagicMock(spec=OpenRouterProvider)
+    provider2.complete_json.side_effect = [
+        json.dumps({"action": "key", "reasoning": "Select all", "key": "Ctrl+A"}),
+        json.dumps(
+            {
+                "action": "type",
+                "reasoning": "Replace text",
+                "target": {"name": "Text editor", "control_type": "Document"},
+                "input_text": "Hello QA Bot",
+            }
+        ),
+    ]
+    agent2 = DesktopTaskAgent(
+        desktop_engine=fake_desktop2,
+        router=HybridEngineRouter(desktop_engine=fake_desktop2, reporter=rep2),
+        provider=provider2,
+        safety=SafetyConfig(max_steps_per_run=5, require_approval=True),
+        reporter=rep2,
+    )
+    res2 = agent2.run(goal="Type Hello QA Bot into the text editor", window_title="qa-bot-test.txt - Notepad")
+    assert res2.status == RunStatus.FAILED
+    assert "selection" in res2.summary.lower()
+    assert fake_desktop2.type_text.call_count == 0
+
+    # 3. Repeated identical failing actions terminate safely instead of looping
+    rep3 = RunReporter(paths=paths, emit_terminal=False)
+    fake_desktop3 = MagicMock(spec=DesktopEngineInterface)
+    fake_desktop3.select_window.return_value = WindowInfo(handle=202, title="qa-bot-test.txt - Notepad")
+    fake_desktop3.inspect_window.return_value = DesktopSnapshot(
+        window=WindowInfo(handle=202, title="qa-bot-test.txt - Notepad"),
+        controls=[editor_ctrl.model_copy(update={"value": ""})],
+    )
+    fake_desktop3.click.return_value = DesktopActionResult(
+        action="click",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=True,
+        executed=True,
+        verification_status=VerificationStatus.UNCERTAIN,
+        verification_notes="No UI change.",
+    )
+    provider3 = MagicMock(spec=OpenRouterProvider)
+    provider3.complete_json.return_value = json.dumps(
+        {
+            "action": "click",
+            "reasoning": "Click editor",
+            "target": {"name": "Text editor", "control_type": "Document"},
+        }
+    )
+    agent3 = DesktopTaskAgent(
+        desktop_engine=fake_desktop3,
+        router=HybridEngineRouter(desktop_engine=fake_desktop3, reporter=rep3),
+        provider=provider3,
+        safety=SafetyConfig(max_steps_per_run=10, require_approval=True),
+        reporter=rep3,
+    )
+    res3 = agent3.run(goal="Click Text editor", window_title="qa-bot-test.txt - Notepad")
+    assert res3.status == RunStatus.FAILED
+    assert "repeated identical action" in res3.summary.lower()
+    assert res3.steps_executed == 2

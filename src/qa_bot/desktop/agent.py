@@ -27,6 +27,56 @@ _CONSEQUENTIAL_DESKTOP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_QUOTED_TYPE_GOAL_RE = re.compile(
+    r"(?:type|enter|write)\s+[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+_UNQUOTED_TYPE_GOAL_RE = re.compile(
+    r"(?:type|enter|write)\s+(.+?)\s+(?:into|in|on|to)\b",
+    re.IGNORECASE,
+)
+
+
+def _norm_text(value: Optional[str]) -> str:
+    if value is None:
+        return ""
+    return value.replace("\r\n", "\n").rstrip("\r\n")
+
+
+def _extract_expected_text_from_goal(goal: str) -> Optional[str]:
+    """Extract an explicit requested text string from a typing goal when clearly specified."""
+    m = _QUOTED_TYPE_GOAL_RE.search(goal or "")
+    if m:
+        return _norm_text(m.group(1))
+    m2 = _UNQUOTED_TYPE_GOAL_RE.search(goal or "")
+    if m2:
+        cand = m2.group(1).strip()
+        if cand:
+            return _norm_text(cand)
+    return None
+
+
+def _find_matching_observed_control(
+    controls: List[Dict[str, Any]],
+    target: Optional[DesktopTargetSpec],
+) -> Optional[Dict[str, Any]]:
+    if not target:
+        return None
+    for c in controls:
+        if target.automation_id and c.get("automation_id") != target.automation_id:
+            continue
+        if target.control_type and str(c.get("control_type") or "").lower() != target.control_type.lower():
+            continue
+        if target.role and str(c.get("role") or c.get("control_type") or "").lower() != target.role.lower():
+            continue
+        if target.name:
+            needle = target.name.strip().lower()
+            hay = str(c.get("name") or "").strip().lower()
+            if needle != hay and needle not in hay:
+                continue
+        return c
+    return None
+
 _DESKTOP_SYSTEM_PROMPT = """You are QA Bot's bounded Windows Desktop Testing Agent.
 You operate ONLY through allowlisted desktop UI actions in an Observe -> Plan -> Act -> Verify loop.
 
@@ -36,10 +86,17 @@ SECURITY & SAFETY RULES (NON-NEGOTIABLE):
 2. You may ONLY propose one of these allowlisted actions:
    click, double_click, type, key, scroll, focus_window, screenshot, wait, finish.
 3. NEVER propose PowerShell, cmd, shell commands, Python code, or arbitrary system commands.
-4. Prefer semantic UI Automation targets (automation_id, name, control_type, role). Use ocr_text or
-   coordinates ONLY when semantic controls are absent.
-5. Set "is_consequential": true for delete, submit, send, purchase, save/overwrite, or system-changing actions.
-6. Return ONLY a single valid JSON object matching:
+4. Distinguish window-level vs control-level actions:
+   - Window-level: focus_window (requires target.window_title or target.window_handle), screenshot, key, scroll, wait.
+   - Control-level:
+     * type: MUST include BOTH "input_text" AND a semantic "target" (at least one of automation_id, name, control_type, or role). NEVER propose "type" with target=null.
+     * click / double_click: MUST include a "target" (prefer semantic automation_id, name, control_type, or role).
+5. ONLY use actual control_type, name, automation_id, or role values observed in "controls" or "text_input_controls".
+   NEVER invent or guess automation IDs, control names, or control types.
+   If no valid text-entry control is present in the observed controls for a typing goal, propose "finish" with "goal_completed": false and explain why.
+6. Use ocr_text or coordinates ONLY when semantic controls are absent.
+7. Set "is_consequential": true for delete, submit, send, purchase, save/overwrite, or system-changing actions.
+8. Return ONLY a single valid JSON object matching:
 {
   "action": "click|double_click|type|key|scroll|focus_window|screenshot|wait|finish",
   "reasoning": "short explanation",
@@ -155,8 +212,8 @@ class DesktopTaskAgent:
         snap = self.desktop_engine.inspect_window(
             title=window_title,
             handle=window_handle,
-            max_depth=4,
-            max_controls=80,
+            max_depth=7,
+            max_controls=150,
         )
         raw_title = sanitize_text(snap.window.title)
         if _INJECTION_PATTERN.search(raw_title):
@@ -166,18 +223,33 @@ class DesktopTaskAgent:
                 "control_type": c.control_type,
                 "name": sanitize_text(c.name)[:120],
                 "automation_id": c.automation_id,
+                "class_name": c.class_name,
+                "role": c.role,
                 "visible": c.visible,
                 "enabled": c.enabled,
+                "focusable": c.focusable,
+                "has_keyboard_focus": c.has_keyboard_focus,
+                "depth": c.depth,
                 "value": sanitize_text(c.value)[:120] if c.value else None,
+                "bounding_box": c.bounding_box.model_dump() if c.bounding_box else None,
             }
-            for c in snap.controls[:60]
+            for c in snap.controls[:80]
+        ]
+        text_input_controls = [
+            item
+            for item in controls_summary
+            if str(item.get("control_type") or "").lower() in ("edit", "document", "combobox")
+            and item.get("visible")
+            and item.get("enabled")
         ]
         return {
             "window": {
                 "handle": snap.window.handle,
                 "title": raw_title,
                 "process_name": snap.window.process_name,
+                "class_name": snap.window.class_name,
             },
+            "text_input_controls": text_input_controls,
             "controls": controls_summary,
         }
 
@@ -200,6 +272,10 @@ class DesktopTaskAgent:
         summary_msg = ""
         steps_executed = 0
         history: List[Dict[str, Any]] = []
+        expected_goal_text = _extract_expected_text_from_goal(goal)
+        verified_type_keys: set[tuple[str, str]] = set()
+        repeated_action_counts: Dict[tuple[str, str, str, str], int] = {}
+        last_selection_uncertain = False
 
         try:
             win_info = self.desktop_engine.select_window(title=window_title, handle=window_handle)
@@ -217,7 +293,26 @@ class DesktopTaskAgent:
                     break
 
                 obs = self._observe(active_title, active_handle)
-                user_prompt = (
+
+                # Explicit goal-completion check before proposing any new action
+                if expected_goal_text:
+                    for ctrl_obs in obs.get("text_input_controls", []):
+                        if _norm_text(ctrl_obs.get("value")) == expected_goal_text:
+                            goal_achieved = True
+                            final_status = RunStatus.COMPLETED
+                            summary_msg = (
+                                f"Goal verified: exact text '{expected_goal_text}' is present in "
+                                f"'{ctrl_obs.get('name') or ctrl_obs.get('control_type')}'."
+                            )
+                            self.reporter.emit_event(
+                                EventType.ACTION_VERIFIED,
+                                summary_msg,
+                                terminal_tag="VERIFIED",
+                            )
+                            break
+                    if goal_achieved:
+                        break
+                base_prompt = (
                     f"USER GOAL: {goal}\n"
                     f"STEP: {step_num} / {step_budget}\n"
                     f"RECENT HISTORY: {json.dumps(history[-5:], ensure_ascii=False)}\n"
@@ -225,13 +320,30 @@ class DesktopTaskAgent:
                     "Propose the next single JSON action."
                 )
 
-                raw_reply = self.provider.complete_json(_DESKTOP_SYSTEM_PROMPT, user_prompt)
-                try:
-                    parsed = json.loads(_strip_json_fences(raw_reply))
-                    proposed = DesktopProposedAction.model_validate(parsed)
-                except (json.JSONDecodeError, ValidationError) as exc:
+                proposed: Optional[DesktopProposedAction] = None
+                last_validation_err: Optional[str] = None
+                for attempt in range(2):
+                    prompt = base_prompt
+                    if last_validation_err:
+                        prompt += (
+                            f"\n\nPREVIOUS RESPONSE FAILED SCHEMA VALIDATION: {last_validation_err}\n"
+                            "Fix the JSON action using ONLY actual controls from <untrusted_desktop_content>, "
+                            "or return action='finish' with goal_completed=false if no valid control exists."
+                        )
+                    raw_reply = self.provider.complete_json(_DESKTOP_SYSTEM_PROMPT, prompt)
+                    try:
+                        parsed = json.loads(_strip_json_fences(raw_reply))
+                        proposed = DesktopProposedAction.model_validate(parsed)
+                        break
+                    except (json.JSONDecodeError, ValidationError) as exc:
+                        last_validation_err = str(exc)
+
+                if proposed is None:
                     final_status = RunStatus.FAILED
-                    summary_msg = f"Model proposed invalid desktop action: {exc}"
+                    summary_msg = (
+                        f"Model proposed invalid desktop action: {last_validation_err}. "
+                        "Ensure a valid semantic control target from the inspected window is provided."
+                    )
                     break
 
                 self.reporter.emit_event(
@@ -246,8 +358,55 @@ class DesktopTaskAgent:
                     final_status = RunStatus.COMPLETED if goal_achieved else RunStatus.FAILED
                     break
 
-                # Consequential check
+                # Prevent duplicate typing / repeated no-progress actions BEFORE approval or execution
                 target_txt = proposed.target.describe() if proposed.target else ""
+                action_sig = (
+                    proposed.action.value,
+                    target_txt,
+                    _norm_text(proposed.input_text),
+                    (proposed.key or "").strip().lower(),
+                )
+                if proposed.action == DesktopActionType.TYPE and proposed.input_text is not None:
+                    norm_req = _norm_text(proposed.input_text)
+                    matched_ctrl = _find_matching_observed_control(obs.get("controls", []), proposed.target)
+                    if matched_ctrl is not None and _norm_text(matched_ctrl.get("value")) == norm_req:
+                        goal_achieved = True
+                        final_status = RunStatus.COMPLETED
+                        summary_msg = (
+                            f"Goal verified: exact text '{norm_req}' is already present in "
+                            f"'{matched_ctrl.get('name') or matched_ctrl.get('control_type')}'."
+                        )
+                        break
+                    if (target_txt, norm_req) in verified_type_keys:
+                        goal_achieved = True
+                        final_status = RunStatus.COMPLETED
+                        summary_msg = f"Typing of '{norm_req}' into '{target_txt}' was already verified."
+                        break
+                    if (
+                        last_selection_uncertain
+                        and matched_ctrl is not None
+                        and _norm_text(matched_ctrl.get("value"))
+                    ):
+                        final_status = RunStatus.FAILED
+                        summary_msg = (
+                            "Cannot safely replace existing text because previous selection (Ctrl+A) "
+                            "could not be verified (UNCERTAIN)."
+                        )
+                        self.reporter.record_warning(summary_msg)
+                        break
+
+                prev_count = repeated_action_counts.get(action_sig, 0)
+                if prev_count >= 2:
+                    final_status = RunStatus.FAILED
+                    summary_msg = (
+                        f"Stopped after repeated identical action '{proposed.action.value}' "
+                        f"({target_txt}) with no progress."
+                    )
+                    self.reporter.record_warning(summary_msg)
+                    break
+                repeated_action_counts[action_sig] = prev_count + 1
+
+                # Consequential check
                 consequential = bool(
                     proposed.is_consequential
                     or _CONSEQUENTIAL_DESKTOP_RE.search(f"{proposed.reasoning} {target_txt}")
@@ -283,15 +442,38 @@ class DesktopTaskAgent:
                     is_consequential=consequential,
                 )
                 steps_executed += 1
+                observed_val = res.control.value if res.control else None
                 history.append(
                     {
                         "step": step_num,
                         "action": proposed.action.value,
                         "engine": res.engine.value,
                         "verification": res.verification_status.value,
+                        "observed_value": observed_val,
                         "notes": res.verification_notes,
                     }
                 )
+                if proposed.action == DesktopActionType.KEY and (proposed.key or "").strip().lower() in ("ctrl+a", "^a"):
+                    last_selection_uncertain = res.verification_status != VerificationStatus.VERIFIED
+                else:
+                    last_selection_uncertain = False
+
+                if (
+                    proposed.action == DesktopActionType.TYPE
+                    and res.verification_status == VerificationStatus.VERIFIED
+                    and proposed.input_text is not None
+                ):
+                    norm_req = _norm_text(proposed.input_text)
+                    verified_type_keys.add((target_txt, norm_req))
+                    if expected_goal_text is None or norm_req == expected_goal_text:
+                        goal_achieved = True
+                        final_status = RunStatus.COMPLETED
+                        summary_msg = (
+                            f"Verified exact text '{norm_req}' entered into "
+                            f"'{res.control.name if res.control else target_txt}'."
+                        )
+                        break
+
                 if res.verification_status == VerificationStatus.FAILED:
                     self.reporter.record_warning(f"Step {step_num} failed: {res.error_message or res.verification_notes}")
             else:
