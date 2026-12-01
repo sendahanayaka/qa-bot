@@ -1,0 +1,45 @@
+# QA Bot Example Configuration File
+# Copy to `qa_bot.toml` in your working directory or `%APPDATA%\qa-bot\config.toml`
+# Precedence order: CLI options > Environment variables > Local config file > Application defaults
+
+[general]
+# Logging verbosity: DEBUG, INFO, WARNING, ERROR, CRITICAL
+log_level = "INFO"
+
+# Optional custom base data directory (defaults to %LOCALAPPDATA%\qa-bot on Windows)
+# data_dir = "C:\\Users\\User\\AppData\\Local\\qa-bot"
+
+[browser]
+# Headed visible execution by default as per QA Bot specifications
+headless = false
+channel = "chrome"
+cdp_port = 9222
+default_timeout_seconds = 30
+
+[desktop]
+backend = "uia"
+action_delay_ms = 100
+
+[ai]
+# OpenRouter API key for LLM orchestrator (leave empty or set via QA_BOT_OPENROUTER_API_KEY env var)
+# DO NOT commit real API keys to version control!
+# openrouter_api_key = "sk-or-v1-..."
+openrouter_model = "anthropic/claude-3.5-sonnet"
+openrouter_base_url = "https://openrouter.ai/api/v1"
+
+[safety]
+# Require interactive human approval before consequential actions
+require_approval = true
+max_steps_per_run = 50
+timeout_seconds = 600
+
+# Optional domain allowlist for web testing (empty means all allowed)
+# allowed_domains = ["example.com", "myapp.local"]
+
+# Optional desktop application allowlist
+# allowed_apps = ["notepad.exe", "calc.exe"]
+
+[reports]
+generate_html = true
+generate_json = true
+generate_csv = false

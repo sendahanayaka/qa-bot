@@ -1,0 +1,42 @@
+# Byte-compiled / optimized files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+
+# Configuration files containing credentials or user overrides
+qa_bot.toml
+qa-bot.toml
+.qa-bot.toml
+.env
+.env.*
+!.env.example
+
+# Runtime data & logs
+*.log
+runs/
+reports/
+screenshots/
+data/
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,356 @@
+"""Bounded Observe -> Plan -> Act -> Verify agent orchestrator for Task-Guided Testing."""
+
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from qa_bot.ai.exceptions import (
+    AICancelledError,
+    AIError,
+    AIResponseError,
+    SafetyPolicyError,
+)
+from qa_bot.ai.guardrails import (
+    detect_prompt_injection,
+    is_consequential_action,
+    sanitize_observation,
+    validate_safe_url,
+)
+from qa_bot.ai.models import AllowedActionType, GuidedTestResult, ProposedAction
+from qa_bot.ai.provider import AIProvider
+from qa_bot.browser.engine import BrowserEngine
+from qa_bot.browser.models import ActionResult
+from qa_bot.config.settings import SafetyConfig
+from qa_bot.core.models import StepRecord
+from qa_bot.core.status import EventType, FailureCategory, RunStatus, StepStatus, VerificationStatus
+from qa_bot.reporting.sanitizer import redact_typed_input, sanitize_text
+from qa_bot.reporting.service import RunReporter
+
+ApprovalCallback = Callable[[ProposedAction, str], bool]
+
+
+class TaskGuidedAgent:
+    """Executes natural-language testing goals using an Observe -> Plan -> Act -> Verify loop."""
+
+    def __init__(
+        self,
+        engine: BrowserEngine,
+        provider: AIProvider,
+        safety: SafetyConfig,
+        reporter: RunReporter,
+        approval_callback: Optional[ApprovalCallback] = None,
+        allow_local: bool = False,
+        max_retries_per_step: int = 1,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        self.engine = engine
+        self.provider = provider
+        self.safety = safety
+        self.reporter = reporter
+        self.approval_callback = approval_callback
+        self.allow_local = allow_local
+        self.max_retries_per_step = max(0, max_retries_per_step)
+        self.cancel_event = cancel_event or threading.Event()
+
+    def _execute_browser_action(self, proposed: ProposedAction) -> ActionResult:
+        """Dispatch strictly allowlisted BrowserEngine methods."""
+        act = proposed.action
+        tgt = proposed.target
+
+        if act == AllowedActionType.CLICK and tgt:
+            return self.engine.click(
+                selector=tgt.selector,
+                text=tgt.text,
+                role=tgt.role,
+                attributes=tgt.attributes,
+            )
+        if act == AllowedActionType.TYPE and tgt:
+            return self.engine.type_text(
+                input_text=proposed.input_text or "",
+                selector=tgt.selector,
+                text=tgt.text,
+                role=tgt.role,
+                attributes=tgt.attributes,
+            )
+        if act == AllowedActionType.KEY:
+            return self.engine.press_key(proposed.key or "")
+        if act == AllowedActionType.HOVER and tgt:
+            return self.engine.hover(
+                selector=tgt.selector,
+                text=tgt.text,
+                role=tgt.role,
+                attributes=tgt.attributes,
+            )
+        if act == AllowedActionType.SCROLL:
+            return self.engine.scroll(
+                direction=proposed.direction or "down",
+                amount=proposed.amount if proposed.amount is not None else 400,
+                selector=tgt.selector if tgt else None,
+            )
+        if act == AllowedActionType.NAVIGATE:
+            return self.engine.navigate(proposed.url or "")
+        if act == AllowedActionType.SCREENSHOT:
+            step_id = self.reporter.next_step_id()
+            t0 = time.monotonic()
+            shot_res = self.engine.capture_screenshot(label="agent_capture", full_page=False, step_id=step_id)
+            self.engine._record_action_outcome(step_id, "screenshot", "page", shot_res, t0)
+            return shot_res
+        if act == AllowedActionType.WAIT:
+            wait_sec = proposed.wait_seconds if proposed.wait_seconds is not None else 1.0
+            time.sleep(wait_sec)
+            return ActionResult(
+                action="wait",
+                dispatched=True,
+                executed=True,
+                verification_status=VerificationStatus.VERIFIED,
+                verification_notes=f"Waited {wait_sec:.1f}s.",
+            )
+
+        return ActionResult(
+            action=act.value,
+            dispatched=False,
+            executed=False,
+            verification_status=VerificationStatus.FAILED,
+            verification_notes=f"Unsupported action '{act.value}'.",
+            error_message=f"Action '{act.value}' is not permitted.",
+            failure_category=FailureCategory.SAFETY_POLICY_REFUSAL,
+        )
+
+    def _record_policy_refusal(self, action_name: str, target: str, reason: str, page_url: Optional[str]) -> None:
+        step_id = self.reporter.next_step_id()
+        self.reporter.emit_event(
+            EventType.ACTION_FAILED,
+            f"Safety policy refusal ({action_name}): {reason}",
+            step_id=step_id,
+            payload={"action": action_name, "target": target},
+            terminal_tag="SAFETY",
+            is_error=True,
+        )
+        self.reporter.record_step(
+            StepRecord(
+                run_id=self.reporter.run_id,
+                step_id=step_id,
+                action=action_name,
+                target=target,
+                page_url=page_url,
+                status=StepStatus.FAILED,
+                verification_status=VerificationStatus.FAILED,
+                verification_evidence=reason,
+                error_type=FailureCategory.SAFETY_POLICY_REFUSAL.value,
+                error_message=reason,
+            )
+        )
+
+    def run(
+        self,
+        url: str,
+        goal: str,
+        max_steps: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        keep_open: bool = False,
+    ) -> GuidedTestResult:
+        """Run the bounded Observe -> Plan -> Act -> Verify loop for the given URL and goal."""
+        effective_max_steps = min(max_steps or self.safety.max_steps_per_run, self.safety.max_steps_per_run)
+        effective_timeout = min(timeout_seconds or self.safety.timeout_seconds, self.safety.timeout_seconds)
+
+        # Validate initial target URL before launching browser
+        validate_safe_url(
+            url,
+            initial_url=url,
+            allowed_domains=self.safety.allowed_domains,
+            allow_local=self.allow_local,
+        )
+
+        final_status = RunStatus.FAILED
+        error_summary: Optional[str] = None
+        goal_verified = False
+        completion_summary = ""
+        steps_executed = 0
+        verified_count = 0
+        agent_verified_steps = 0
+        last_step_failed = False
+        history: List[Dict[str, Any]] = []
+        started_monotonic = time.monotonic()
+
+        try:
+            self.engine.start(initial_url=url)
+            # Initial navigation counts as verified if it succeeded
+            if self.reporter.record.steps and self.reporter.record.steps[-1].verification_status == VerificationStatus.VERIFIED:
+                verified_count += 1
+
+            for step_idx in range(1, effective_max_steps + 1):
+                if self.cancel_event.is_set():
+                    raise AICancelledError("Run cancelled by user or caller.")
+
+                if (time.monotonic() - started_monotonic) >= effective_timeout:
+                    error_summary = f"Run exceeded timeout limit of {effective_timeout}s."
+                    self.reporter.record_warning(error_summary)
+                    final_status = RunStatus.TIMED_OUT
+                    break
+
+                # 1. OBSERVE
+                snapshot = self.engine.get_dom_snapshot(max_elements=60)
+                obs = sanitize_observation(snapshot)
+                if detect_prompt_injection(obs):
+                    self.reporter.record_warning(
+                        "Potential prompt-injection pattern detected in untrusted page content; safety policy enforced."
+                    )
+
+                # 2. PLAN (with bounded replanning on invalid/malformed model responses)
+                proposed: Optional[ProposedAction] = None
+                plan_attempts = 1 + self.max_retries_per_step
+                for plan_try in range(1, plan_attempts + 1):
+                    try:
+                        proposed = self.provider.propose_next_action(
+                            obs, goal, history, cancel_event=self.cancel_event
+                        )
+                        break
+                    except AIResponseError as exc:
+                        if plan_try >= plan_attempts:
+                            raise
+                        self.reporter.record_recovery(
+                            f"Invalid AI action response (attempt {plan_try}/{plan_attempts}): {sanitize_text(str(exc))}. Replanning..."
+                        )
+                assert proposed is not None
+                target_desc = (
+                    proposed.url
+                    or (proposed.target.describe() if proposed.target else None)
+                    or proposed.key
+                    or proposed.direction
+                    or ""
+                )
+                if proposed.action == AllowedActionType.TYPE:
+                    target_desc = f"{target_desc} ({redact_typed_input(proposed.input_text or '', target_desc)})"
+
+                self.reporter.emit_event(
+                    EventType.LOG_EMITTED,
+                    f"Plan step {step_idx}: {proposed.action.value} -> {sanitize_text(proposed.reasoning)}",
+                    payload={"action": proposed.action.value, "target": sanitize_text(target_desc)},
+                    terminal_tag="PLAN",
+                )
+
+                # 3. FINISH CHECK (must be backed by verified evidence, not immediately after unresolved failures)
+                if proposed.action == AllowedActionType.FINISH:
+                    completion_summary = sanitize_text(proposed.completion_summary or proposed.reasoning)
+                    if proposed.goal_completed and agent_verified_steps > 0 and not last_step_failed:
+                        goal_verified = True
+                        final_status = RunStatus.COMPLETED
+                    elif proposed.goal_completed and last_step_failed:
+                        goal_verified = False
+                        final_status = RunStatus.FAILED
+                        error_summary = (
+                            "Agent proposed completion after failed action(s) without verified recovery."
+                        )
+                        self.reporter.record_warning(error_summary)
+                    elif proposed.goal_completed and agent_verified_steps == 0:
+                        goal_verified = False
+                        final_status = RunStatus.FAILED
+                        error_summary = "Agent proposed completion without any verified browser action evidence."
+                        self.reporter.record_warning(error_summary)
+                    else:
+                        goal_verified = False
+                        final_status = RunStatus.FAILED
+                        error_summary = completion_summary or "Testing goal was not satisfied."
+                    break
+
+                # 4. GUARDRAILS: URL validation for navigate
+                if proposed.action == AllowedActionType.NAVIGATE and proposed.url:
+                    try:
+                        validate_safe_url(
+                            proposed.url,
+                            initial_url=url,
+                            allowed_domains=self.safety.allowed_domains,
+                            allow_local=self.allow_local,
+                        )
+                    except SafetyPolicyError as exc:
+                        error_summary = str(exc)
+                        self._record_policy_refusal("navigate", proposed.url, error_summary, obs.url)
+                        final_status = RunStatus.FAILED
+                        break
+
+                # 5. GUARDRAILS: Consequential action approval gate
+                consequential, cons_reason = is_consequential_action(proposed)
+                if consequential and self.safety.require_approval:
+                    approved = False
+                    if self.approval_callback is not None:
+                        approved = bool(self.approval_callback(proposed, cons_reason))
+                    if not approved:
+                        error_summary = f"Consequential action '{proposed.action.value}' refused ({cons_reason})."
+                        self._record_policy_refusal(proposed.action.value, target_desc, error_summary, obs.url)
+                        final_status = RunStatus.FAILED
+                        break
+
+                # 6. ACT & VERIFY (with bounded retry ONLY for non-consequential actions)
+                attempts = 1 if consequential else (1 + self.max_retries_per_step)
+                res: Optional[ActionResult] = None
+                for attempt in range(1, attempts + 1):
+                    if attempt > 1:
+                        self.reporter.record_recovery(
+                            f"Retrying non-consequential action '{proposed.action.value}' (attempt {attempt}/{attempts})."
+                        )
+                    res = self._execute_browser_action(proposed)
+                    if res.verification_status != VerificationStatus.FAILED:
+                        break
+
+                steps_executed += 1
+                assert res is not None
+                if res.verification_status == VerificationStatus.VERIFIED:
+                    verified_count += 1
+                    agent_verified_steps += 1
+                    last_step_failed = False
+                elif res.verification_status == VerificationStatus.FAILED:
+                    last_step_failed = True
+                else:
+                    last_step_failed = False
+
+                # 7. POST-ACTION REDIRECT CHECK
+                current_url = res.after_url or obs.url
+                if current_url and current_url != "about:blank":
+                    try:
+                        validate_safe_url(
+                            current_url,
+                            initial_url=url,
+                            allowed_domains=self.safety.allowed_domains,
+                            allow_local=self.allow_local,
+                        )
+                    except SafetyPolicyError as exc:
+                        error_summary = f"Unsafe redirect detected: {exc}"
+                        self._record_policy_refusal("redirect_check", current_url, error_summary, current_url)
+                        final_status = RunStatus.FAILED
+                        break
+
+                history.append(
+                    {
+                        "step": step_idx,
+                        "action": proposed.action.value,
+                        "target": sanitize_text(target_desc),
+                        "verification": res.verification_status.value,
+                        "notes": sanitize_text(res.verification_notes),
+                    }
+                )
+            else:
+                error_summary = f"Reached maximum step limit ({effective_max_steps}) without goal completion."
+                self.reporter.record_warning(error_summary)
+                final_status = RunStatus.FAILED
+
+        except (KeyboardInterrupt, AICancelledError) as exc:
+            final_status = RunStatus.INTERRUPTED
+            error_summary = str(exc) or "Interrupted by user."
+        except AIError as exc:
+            final_status = RunStatus.FAILED
+            error_summary = str(exc)
+        except Exception as exc:
+            final_status = RunStatus.FAILED
+            error_summary = sanitize_text(str(exc))
+        finally:
+            self.engine.close(keep_open=keep_open, run_status=final_status, error_summary=error_summary)
+
+        return GuidedTestResult(
+            run_id=self.reporter.run_id,
+            status=final_status,
+            goal=goal,
+            goal_verified=goal_verified,
+            steps_executed=steps_executed,
+            summary=completion_summary or error_summary or "",
+            report_paths=dict(self.reporter.record.report_paths),
+        )

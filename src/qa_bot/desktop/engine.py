@@ -1,0 +1,970 @@
+"""Windows UI Automation engine behind a clean, library-agnostic interface."""
+
+from abc import ABC, abstractmethod
+import ctypes
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from qa_bot.browser.models import EvidenceReference
+from qa_bot.config.settings import DesktopConfig
+from qa_bot.core.models import StepRecord, generate_run_id
+from qa_bot.core.status import (
+    EngineType,
+    EventType,
+    FailureCategory,
+    StepStatus,
+    VerificationStatus,
+)
+from qa_bot.desktop.exceptions import (
+    ControlNotFoundError,
+    DesktopDependencyError,
+    DesktopError,
+    WindowNotFoundError,
+)
+from qa_bot.desktop.models import (
+    DesktopActionResult,
+    DesktopBoundingBox,
+    DesktopControl,
+    DesktopSnapshot,
+    DesktopTargetSpec,
+    WindowInfo,
+)
+from qa_bot.desktop.platform import capture_pil_screenshot, check_windows_support
+from qa_bot.paths.manager import AppPaths
+from qa_bot.reporting.sanitizer import redact_typed_input, sanitize_text
+from qa_bot.reporting.service import RunReporter
+
+
+def _rect_to_bbox(rect: Any) -> Optional[DesktopBoundingBox]:
+    if rect is None:
+        return None
+    try:
+        left = int(rect.left)
+        top = int(rect.top)
+        right = int(rect.right)
+        bottom = int(rect.bottom)
+        w = max(0, right - left)
+        h = max(0, bottom - top)
+        if w == 0 and h == 0:
+            return None
+        return DesktopBoundingBox(x=left, y=top, width=w, height=h)
+    except Exception:
+        return None
+
+
+def _get_process_name(pid: Optional[int]) -> Optional[str]:
+    if not pid or pid <= 0:
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        process_query_limited_information = 0x1000
+        handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+        if not handle:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = ctypes.c_ulong(512)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return Path(buf.value).name
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+    return None
+
+
+def _normalize_pywinauto_keys(key_combo: str) -> str:
+    """Translate human-friendly key names (e.g. 'Ctrl+S', 'Enter', 'Escape') to pywinauto send_keys syntax."""
+    raw = (key_combo or "").strip()
+    if not raw:
+        return ""
+    special_map = {
+        "enter": "{ENTER}",
+        "return": "{ENTER}",
+        "tab": "{TAB}",
+        "escape": "{ESC}",
+        "esc": "{ESC}",
+        "backspace": "{BACKSPACE}",
+        "delete": "{DELETE}",
+        "del": "{DELETE}",
+        "space": "{SPACE}",
+        "up": "{UP}",
+        "down": "{DOWN}",
+        "left": "{LEFT}",
+        "right": "{RIGHT}",
+        "home": "{HOME}",
+        "end": "{END}",
+        "pageup": "{PGUP}",
+        "pagedown": "{PGDN}",
+        "f1": "{F1}",
+        "f2": "{F2}",
+        "f3": "{F3}",
+        "f4": "{F4}",
+        "f5": "{F5}",
+        "f6": "{F6}",
+        "f7": "{F7}",
+        "f8": "{F8}",
+        "f9": "{F9}",
+        "f10": "{F10}",
+        "f11": "{F11}",
+        "f12": "{F12}",
+    }
+    if "+" in raw and not raw.startswith("{"):
+        parts = [p.strip() for p in raw.split("+") if p.strip()]
+        mods = ""
+        key_part = ""
+        for p in parts:
+            pl = p.lower()
+            if pl in ("ctrl", "control"):
+                mods += "^"
+            elif pl == "alt":
+                mods += "%"
+            elif pl == "shift":
+                mods += "+"
+            else:
+                key_part = special_map.get(pl, p.lower() if len(p) == 1 else f"{{{p.upper()}}}")
+        return f"{mods}{key_part}"
+    return special_map.get(raw.lower(), raw)
+
+
+class DesktopEngineInterface(ABC):
+    """Library-agnostic interface for Windows desktop inspection and automation."""
+
+    @abstractmethod
+    def list_windows(self, visible_only: bool = True) -> List[WindowInfo]:
+        """List available desktop windows and metadata."""
+
+    @abstractmethod
+    def select_window(
+        self,
+        title: Optional[str] = None,
+        handle: Optional[int] = None,
+        process_id: Optional[int] = None,
+    ) -> WindowInfo:
+        """Select an active target window."""
+
+    @abstractmethod
+    def focus_window(
+        self,
+        title: Optional[str] = None,
+        handle: Optional[int] = None,
+    ) -> DesktopActionResult:
+        """Bring a target window to the foreground and verify focus."""
+
+    @abstractmethod
+    def inspect_window(
+        self,
+        title: Optional[str] = None,
+        handle: Optional[int] = None,
+        max_depth: int = 4,
+        max_controls: int = 120,
+    ) -> DesktopSnapshot:
+        """Read-only inspection of a window and its accessibility control hierarchy."""
+
+    @abstractmethod
+    def find_controls(
+        self,
+        *,
+        name: Optional[str] = None,
+        automation_id: Optional[str] = None,
+        control_type: Optional[str] = None,
+        role: Optional[str] = None,
+        window_title: Optional[str] = None,
+        window_handle: Optional[int] = None,
+    ) -> List[DesktopControl]:
+        """Find matching controls in the active or specified window."""
+
+    @abstractmethod
+    def click(self, target: DesktopTargetSpec, double_click: bool = False) -> DesktopActionResult:
+        """Click or double-click a semantic desktop control."""
+
+    @abstractmethod
+    def type_text(self, text: str, target: DesktopTargetSpec) -> DesktopActionResult:
+        """Enter text into a semantic desktop control with read-back verification."""
+
+    @abstractmethod
+    def press_key(self, key: str) -> DesktopActionResult:
+        """Send a key press or keyboard shortcut to the active desktop window."""
+
+    @abstractmethod
+    def scroll(
+        self,
+        direction: str = "down",
+        amount: int = 3,
+        target: Optional[DesktopTargetSpec] = None,
+    ) -> DesktopActionResult:
+        """Scroll the active desktop window or target control."""
+
+    @abstractmethod
+    def capture_screenshot(
+        self,
+        label: str = "desktop",
+        window_handle: Optional[int] = None,
+        full_screen: bool = True,
+        step_id: Optional[str] = None,
+    ) -> DesktopActionResult:
+        """Capture a screenshot of the desktop or target window and register evidence."""
+
+
+class WindowsDesktopEngine(DesktopEngineInterface):
+    """Windows UI Automation engine implemented with pywinauto."""
+
+    def __init__(
+        self,
+        paths: AppPaths,
+        config: Optional[DesktopConfig] = None,
+        run_id: Optional[str] = None,
+        reporter: Optional[RunReporter] = None,
+        auto_screenshots: bool = True,
+    ) -> None:
+        self.paths = paths
+        self.config = config or DesktopConfig()
+        self.run_id = run_id or (reporter.run_id if reporter else generate_run_id(prefix="desktop"))
+        self.reporter = reporter
+        self.auto_screenshots = auto_screenshots
+        self._active_window_handle: Optional[int] = None
+        self._active_window_title: Optional[str] = None
+        self._desktop: Any = None
+
+    def _ensure_backend(self) -> Any:
+        check_windows_support(require_pywinauto=True)
+        if self._desktop is None:
+            try:
+                from pywinauto import Desktop
+            except ImportError as exc:
+                raise DesktopDependencyError(
+                    "pywinauto could not be imported. Install with: pip install pywinauto"
+                ) from exc
+            backend = self.config.backend if self.config.backend in ("uia", "win32") else "uia"
+            self._desktop = Desktop(backend=backend)
+        return self._desktop
+
+    def _wrapper_to_window_info(self, win: Any, visible_only: bool = False) -> Optional[WindowInfo]:
+        try:
+            visible = bool(win.is_visible())
+            if visible_only and not visible:
+                return None
+            title = sanitize_text(str(win.window_text() or ""))
+            if visible_only and not title:
+                return None
+            handle = int(win.handle)
+            enabled = bool(win.is_enabled())
+            pid = int(win.process_id()) if hasattr(win, "process_id") else None
+            cls_name = str(win.class_name() or "") if hasattr(win, "class_name") else None
+            elem_info = getattr(win, "element_info", None)
+            ctrl_type = str(getattr(elem_info, "control_type", "") or "") or None
+            minimized = False
+            try:
+                minimized = bool(win.is_minimized())
+            except Exception:
+                pass
+            bbox = _rect_to_bbox(win.rectangle()) if hasattr(win, "rectangle") else None
+            return WindowInfo(
+                handle=handle,
+                title=title,
+                process_id=pid,
+                process_name=_get_process_name(pid),
+                class_name=cls_name,
+                control_type=ctrl_type,
+                visible=visible,
+                enabled=enabled,
+                minimized=minimized,
+                bounding_box=bbox,
+            )
+        except Exception:
+            return None
+
+    def _wrapper_to_control(self, ctrl: Any, depth: int = 0) -> DesktopControl:
+        elem_info = getattr(ctrl, "element_info", None)
+        ctrl_type = str(getattr(elem_info, "control_type", None) or (ctrl.friendly_class_name() if hasattr(ctrl, "friendly_class_name") else "Control"))
+        name = ""
+        try:
+            name = sanitize_text(str(getattr(elem_info, "name", None) or ctrl.window_text() or ""))
+        except Exception:
+            pass
+        auto_id = getattr(elem_info, "automation_id", None) if elem_info else None
+        cls_name = getattr(elem_info, "class_name", None) if elem_info else None
+        handle = None
+        try:
+            h = getattr(elem_info, "handle", None) or (ctrl.handle if hasattr(ctrl, "handle") else None)
+            handle = int(h) if h else None
+        except Exception:
+            pass
+        visible = True
+        enabled = True
+        has_focus = False
+        try:
+            visible = bool(ctrl.is_visible())
+        except Exception:
+            pass
+        try:
+            enabled = bool(ctrl.is_enabled())
+        except Exception:
+            pass
+        try:
+            has_focus = bool(ctrl.has_keyboard_focus())
+        except Exception:
+            pass
+
+        val: Optional[str] = None
+        try:
+            if hasattr(ctrl, "get_value"):
+                raw_val = ctrl.get_value()
+                if raw_val is not None:
+                    val = sanitize_text(str(raw_val))[:200]
+        except Exception:
+            pass
+
+        bbox = None
+        try:
+            bbox = _rect_to_bbox(ctrl.rectangle())
+        except Exception:
+            pass
+
+        props: Dict[str, Any] = {}
+        if elem_info:
+            for attr in ("framework_id", "process_id", "is_keyboard_focusable"):
+                try:
+                    v = getattr(elem_info, attr, None)
+                    if v is not None:
+                        props[attr] = v
+                except Exception:
+                    pass
+
+        return DesktopControl(
+            control_type=ctrl_type,
+            name=name,
+            automation_id=str(auto_id) if auto_id else None,
+            class_name=str(cls_name) if cls_name else None,
+            role=ctrl_type,
+            value=val,
+            handle=handle,
+            visible=visible,
+            enabled=enabled,
+            focusable=bool(props.get("is_keyboard_focusable", False)),
+            has_keyboard_focus=has_focus,
+            depth=depth,
+            bounding_box=bbox,
+            properties=props,
+        )
+
+    def _resolve_window_wrapper(
+        self,
+        title: Optional[str] = None,
+        handle: Optional[int] = None,
+        process_id: Optional[int] = None,
+    ) -> Tuple[Any, WindowInfo]:
+        desktop = self._ensure_backend()
+        target_handle = handle or (None if title or process_id else self._active_window_handle)
+        target_title = title or (None if target_handle or process_id else self._active_window_title)
+
+        windows = desktop.windows()
+        candidates: List[Tuple[Any, WindowInfo]] = []
+        for w in windows:
+            info = self._wrapper_to_window_info(w)
+            if not info:
+                continue
+            if target_handle is not None and info.handle == target_handle:
+                return w, info
+            if process_id is not None and info.process_id == process_id and info.visible:
+                candidates.append((w, info))
+            elif target_title:
+                needle = target_title.strip().lower()
+                hay = info.title.strip().lower()
+                if needle == hay:
+                    return w, info
+                if needle in hay and info.visible:
+                    candidates.append((w, info))
+
+        if candidates:
+            return candidates[0]
+
+        desc = f"handle={target_handle}" if target_handle else f"title='{target_title}'" if target_title else f"pid={process_id}"
+        raise WindowNotFoundError(f"Desktop window not found ({desc}).")
+
+    def list_windows(self, visible_only: bool = True) -> List[WindowInfo]:
+        desktop = self._ensure_backend()
+        result: List[WindowInfo] = []
+        for win in desktop.windows():
+            info = self._wrapper_to_window_info(win, visible_only=visible_only)
+            if not info:
+                continue
+            result.append(info)
+        return result
+
+    def select_window(
+        self,
+        title: Optional[str] = None,
+        handle: Optional[int] = None,
+        process_id: Optional[int] = None,
+    ) -> WindowInfo:
+        _, info = self._resolve_window_wrapper(title=title, handle=handle, process_id=process_id)
+        self._active_window_handle = info.handle
+        self._active_window_title = info.title
+        return info
+
+    def _record_step(
+        self,
+        action: str,
+        target_desc: str,
+        result: DesktopActionResult,
+        started_monotonic: float,
+        screenshot_paths: Optional[List[str]] = None,
+    ) -> None:
+        if not self.reporter:
+            return
+        step_id = self.reporter.next_step_id()
+        duration_ms = round(max(0.0, (time.monotonic() - started_monotonic) * 1000.0), 2)
+        run_dir_resolved = self.reporter.run_dir.resolve()
+        rel_refs: List[str] = []
+        for p_str in (screenshot_paths or []):
+            try:
+                rel_refs.append(str(Path(p_str).resolve().relative_to(run_dir_resolved)).replace("\\", "/"))
+            except ValueError:
+                rel_refs.append(p_str)
+        for ev in result.evidence:
+            try:
+                rel_refs.append(str(Path(ev.file_path).resolve().relative_to(run_dir_resolved)).replace("\\", "/"))
+            except ValueError:
+                rel_refs.append(ev.file_path)
+
+        if result.verification_status == VerificationStatus.VERIFIED:
+            step_status = StepStatus.COMPLETED
+            self.reporter.emit_event(
+                EventType.ACTION_VERIFIED,
+                result.verification_notes,
+                step_id=step_id,
+                payload={
+                    "action": action,
+                    "engine": result.engine.value,
+                    "target_method": result.target_method,
+                    "routing_reason": result.routing_reason,
+                    "window_title": result.window_title,
+                },
+                terminal_tag="VERIFIED",
+            )
+        elif result.verification_status == VerificationStatus.UNCERTAIN:
+            step_status = StepStatus.COMPLETED
+            self.reporter.emit_event(
+                EventType.VERIFICATION_UNCERTAIN,
+                result.verification_notes,
+                step_id=step_id,
+                payload={
+                    "action": action,
+                    "engine": result.engine.value,
+                    "target_method": result.target_method,
+                },
+                terminal_tag="UNCERTAIN",
+            )
+        else:
+            step_status = StepStatus.FAILED
+            self.reporter.emit_event(
+                EventType.ACTION_FAILED,
+                result.error_message or result.verification_notes,
+                step_id=step_id,
+                payload={
+                    "action": action,
+                    "engine": result.engine.value,
+                    "failure_category": result.failure_category.value if result.failure_category else None,
+                },
+                terminal_tag="FAILED",
+                is_error=True,
+            )
+
+        rec = StepRecord(
+            run_id=self.run_id,
+            step_id=step_id,
+            action=action,
+            target=target_desc,
+            page_url=result.window_title,
+            status=step_status,
+            verification_status=result.verification_status,
+            verification_evidence=result.verification_notes,
+            duration_ms=duration_ms,
+            error_type=result.failure_category.value if result.failure_category else None,
+            error_message=result.error_message,
+            screenshot_references=rel_refs,
+            engine=result.engine.value,
+            target_method=result.target_method,
+            routing_reason=result.routing_reason,
+            window_title=result.window_title,
+        )
+        self.reporter.record_step(rec)
+
+    def focus_window(
+        self,
+        title: Optional[str] = None,
+        handle: Optional[int] = None,
+    ) -> DesktopActionResult:
+        t0 = time.monotonic()
+        try:
+            win, info = self._resolve_window_wrapper(title=title, handle=handle)
+            if info.minimized and hasattr(win, "restore"):
+                win.restore()
+            win.set_focus()
+            time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
+            self._active_window_handle = info.handle
+            self._active_window_title = info.title
+            fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow())  # type: ignore[attr-defined]
+            verified = fg_hwnd == info.handle
+            res = DesktopActionResult(
+                action="focus_window",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="window_handle" if handle else "window_title",
+                dispatched=True,
+                executed=True,
+                window_title=info.title,
+                window_handle=info.handle,
+                verification_status=VerificationStatus.VERIFIED if verified else VerificationStatus.UNCERTAIN,
+                verification_notes=(
+                    f"Window '{info.title}' (handle={info.handle}) focused."
+                    if verified
+                    else f"Focus requested for '{info.title}', but foreground handle is {fg_hwnd}."
+                ),
+            )
+        except Exception as exc:
+            res = DesktopActionResult(
+                action="focus_window",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="window_title",
+                dispatched=True,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Failed to focus window.",
+                error_message=str(exc),
+                failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
+            )
+        self._record_step("focus_window", title or str(handle or "active"), res, t0)
+        return res
+
+    def inspect_window(
+        self,
+        title: Optional[str] = None,
+        handle: Optional[int] = None,
+        max_depth: int = 4,
+        max_controls: int = 120,
+    ) -> DesktopSnapshot:
+        win, info = self._resolve_window_wrapper(title=title, handle=handle)
+        controls: List[DesktopControl] = []
+
+        def _walk(node: Any, depth: int) -> None:
+            if len(controls) >= max_controls or depth > max_depth:
+                return
+            try:
+                children = node.children()
+            except Exception:
+                return
+            for child in children:
+                if len(controls) >= max_controls:
+                    break
+                controls.append(self._wrapper_to_control(child, depth=depth))
+                if depth < max_depth:
+                    _walk(child, depth + 1)
+
+        _walk(win, 1)
+        return DesktopSnapshot(window=info, controls=controls)
+
+    def _resolve_single_control(
+        self,
+        *,
+        name: Optional[str] = None,
+        automation_id: Optional[str] = None,
+        control_type: Optional[str] = None,
+        role: Optional[str] = None,
+        window_title: Optional[str] = None,
+        window_handle: Optional[int] = None,
+    ) -> Tuple[Any, DesktopControl, WindowInfo]:
+        win, win_info = self._resolve_window_wrapper(title=window_title, handle=window_handle)
+        matches: List[Tuple[Any, DesktopControl]] = []
+
+        def _walk(node: Any, depth: int) -> None:
+            if depth > 6 or len(matches) >= 10:
+                return
+            try:
+                children = node.children()
+            except Exception:
+                return
+            for child in children:
+                ctrl_model = self._wrapper_to_control(child, depth=depth)
+                if ctrl_model.matches(
+                    name=name,
+                    automation_id=automation_id,
+                    control_type=control_type,
+                    role=role,
+                ):
+                    matches.append((child, ctrl_model))
+                _walk(child, depth + 1)
+
+        _walk(win, 1)
+        if not matches:
+            raise ControlNotFoundError(
+                f"No UI Automation control found matching name={name!r}, automation_id={automation_id!r}, control_type={control_type!r}."
+            )
+        # Prefer exact name/automation_id visible enabled match if multiple
+        if len(matches) > 1:
+            exact = [
+                m for m in matches
+                if (automation_id and m[1].automation_id == automation_id)
+                or (name and m[1].name.strip().lower() == name.strip().lower())
+            ]
+            visible_exact = [m for m in exact if m[1].visible and m[1].enabled]
+            if len(visible_exact) == 1:
+                return visible_exact[0][0], visible_exact[0][1], win_info
+            if len(exact) == 1:
+                return exact[0][0], exact[0][1], win_info
+            raise ControlNotFoundError(
+                f"Ambiguous desktop control match: found {len(matches)} controls for name={name!r}, automation_id={automation_id!r}."
+            )
+        return matches[0][0], matches[0][1], win_info
+
+    def find_controls(
+        self,
+        *,
+        name: Optional[str] = None,
+        automation_id: Optional[str] = None,
+        control_type: Optional[str] = None,
+        role: Optional[str] = None,
+        window_title: Optional[str] = None,
+        window_handle: Optional[int] = None,
+    ) -> List[DesktopControl]:
+        snapshot = self.inspect_window(title=window_title, handle=window_handle, max_depth=5, max_controls=200)
+        return [
+            c for c in snapshot.controls
+            if c.matches(name=name, automation_id=automation_id, control_type=control_type, role=role)
+        ]
+
+    def click(self, target: DesktopTargetSpec, double_click: bool = False) -> DesktopActionResult:
+        t0 = time.monotonic()
+        action_name = "double_click" if double_click else "click"
+        try:
+            ctrl, ctrl_model, win_info = self._resolve_single_control(
+                name=target.name,
+                automation_id=target.automation_id,
+                control_type=target.control_type,
+                role=target.role,
+                window_title=target.window_title,
+                window_handle=target.window_handle,
+            )
+            if not ctrl_model.visible:
+                raise DesktopError(f"Control '{ctrl_model.name or ctrl_model.control_type}' is not visible.")
+            if not ctrl_model.enabled:
+                raise DesktopError(f"Control '{ctrl_model.name or ctrl_model.control_type}' is disabled.")
+
+            before_snap = self.inspect_window(handle=win_info.handle, max_depth=3, max_controls=60)
+            if double_click and hasattr(ctrl, "double_click_input"):
+                ctrl.double_click_input()
+            elif hasattr(ctrl, "invoke") and not double_click and ctrl_model.control_type in ("Button", "MenuItem"):
+                try:
+                    ctrl.invoke()
+                except Exception:
+                    ctrl.click_input()
+            else:
+                ctrl.click_input()
+
+            time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
+            after_snap = self.inspect_window(handle=win_info.handle, max_depth=3, max_controls=60)
+            changed = (
+                len(after_snap.controls) != len(before_snap.controls)
+                or after_snap.window.title != before_snap.window.title
+                or [(c.name, c.value, c.has_keyboard_focus) for c in after_snap.controls[:20]]
+                != [(c.name, c.value, c.has_keyboard_focus) for c in before_snap.controls[:20]]
+            )
+            res = DesktopActionResult(
+                action=action_name,
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=True,
+                window_title=win_info.title,
+                window_handle=win_info.handle,
+                control=ctrl_model,
+                verification_status=VerificationStatus.VERIFIED if changed else VerificationStatus.UNCERTAIN,
+                verification_notes=(
+                    f"{action_name} executed on '{ctrl_model.name or ctrl_model.control_type}' and window state changed."
+                    if changed
+                    else f"{action_name} dispatched on '{ctrl_model.name or ctrl_model.control_type}', but no UI state change was detected."
+                ),
+            )
+        except ControlNotFoundError as exc:
+            res = DesktopActionResult(
+                action=action_name,
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=False,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Target control not found or ambiguous.",
+                error_message=str(exc),
+                failure_category=FailureCategory.TARGET_NOT_FOUND,
+            )
+        except Exception as exc:
+            res = DesktopActionResult(
+                action=action_name,
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes=f"Desktop {action_name} failed.",
+                error_message=str(exc),
+                failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
+            )
+        self._record_step(action_name, target.describe(), res, t0)
+        return res
+
+    def type_text(self, text: str, target: DesktopTargetSpec) -> DesktopActionResult:
+        t0 = time.monotonic()
+        masked = redact_typed_input(text)
+        try:
+            ctrl, ctrl_model, win_info = self._resolve_single_control(
+                name=target.name,
+                automation_id=target.automation_id,
+                control_type=target.control_type,
+                role=target.role,
+                window_title=target.window_title,
+                window_handle=target.window_handle,
+            )
+            if not ctrl_model.visible or not ctrl_model.enabled:
+                raise DesktopError(f"Control '{ctrl_model.name or ctrl_model.control_type}' is not interactive.")
+
+            if hasattr(ctrl, "set_edit_text"):
+                ctrl.set_edit_text(text)
+            else:
+                ctrl.click_input()
+                ctrl.type_keys(text, with_spaces=True, set_foreground=True)
+
+            time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
+            updated = self._wrapper_to_control(ctrl, depth=ctrl_model.depth)
+            verified = (updated.value is not None and text in updated.value) or updated.has_keyboard_focus
+            res = DesktopActionResult(
+                action="type",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=True,
+                window_title=win_info.title,
+                window_handle=win_info.handle,
+                control=updated,
+                verification_status=VerificationStatus.VERIFIED if verified else VerificationStatus.UNCERTAIN,
+                verification_notes=(
+                    f"Entered text ({masked}) into '{ctrl_model.name or ctrl_model.control_type}' and verified state."
+                    if verified
+                    else f"Dispatched text entry ({masked}), but read-back value could not be confirmed."
+                ),
+            )
+        except ControlNotFoundError as exc:
+            res = DesktopActionResult(
+                action="type",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=False,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Target input control not found.",
+                error_message=str(exc),
+                failure_category=FailureCategory.TARGET_NOT_FOUND,
+            )
+        except Exception as exc:
+            res = DesktopActionResult(
+                action="type",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Desktop text entry failed.",
+                error_message=str(exc),
+                failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
+            )
+        self._record_step("type", target.describe(), res, t0)
+        return res
+
+    def press_key(self, key: str) -> DesktopActionResult:
+        t0 = time.monotonic()
+        try:
+            self._ensure_backend()
+            win, win_info = self._resolve_window_wrapper()
+            before_snap = self.inspect_window(handle=win_info.handle, max_depth=3, max_controls=50)
+            from pywinauto.keyboard import send_keys
+
+            seq = _normalize_pywinauto_keys(key)
+            if not seq:
+                raise DesktopError("Empty key sequence.")
+            win.set_focus()
+            send_keys(seq)
+            time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
+            after_snap = self.inspect_window(handle=win_info.handle, max_depth=3, max_controls=50)
+            changed = (
+                after_snap.window.title != before_snap.window.title
+                or len(after_snap.controls) != len(before_snap.controls)
+                or [(c.name, c.value, c.has_keyboard_focus) for c in after_snap.controls[:20]]
+                != [(c.name, c.value, c.has_keyboard_focus) for c in before_snap.controls[:20]]
+            )
+            res = DesktopActionResult(
+                action="key",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=True,
+                window_title=win_info.title,
+                window_handle=win_info.handle,
+                verification_status=VerificationStatus.VERIFIED if changed else VerificationStatus.UNCERTAIN,
+                verification_notes=(
+                    f"Key '{key}' sent to '{win_info.title}' and UI state changed."
+                    if changed
+                    else f"Key '{key}' sent to '{win_info.title}', but no UI state change was detected."
+                ),
+            )
+        except Exception as exc:
+            res = DesktopActionResult(
+                action="key",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes=f"Key '{key}' failed.",
+                error_message=str(exc),
+                failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
+            )
+        self._record_step("key", key, res, t0)
+        return res
+
+    def scroll(
+        self,
+        direction: str = "down",
+        amount: int = 3,
+        target: Optional[DesktopTargetSpec] = None,
+    ) -> DesktopActionResult:
+        t0 = time.monotonic()
+        try:
+            self._ensure_backend()
+            win, win_info = self._resolve_window_wrapper(
+                title=target.window_title if target else None,
+                handle=target.window_handle if target else None,
+            )
+            wheel_dist = abs(int(amount))
+            if direction.strip().lower() in ("down", "bottom"):
+                wheel_dist = -wheel_dist
+
+            coords: Optional[Tuple[int, int]] = None
+            if target and target.has_semantic_locator():
+                _, ctrl_model, _ = self._resolve_single_control(
+                    name=target.name,
+                    automation_id=target.automation_id,
+                    control_type=target.control_type,
+                    role=target.role,
+                    window_title=win_info.title,
+                    window_handle=win_info.handle,
+                )
+                if ctrl_model.bounding_box:
+                    coords = (ctrl_model.bounding_box.center_x, ctrl_model.bounding_box.center_y)
+            if coords is None and win_info.bounding_box:
+                coords = (win_info.bounding_box.center_x, win_info.bounding_box.center_y)
+            if coords is None:
+                raise DesktopError("Cannot determine scroll target coordinates from window bounds.")
+
+            from pywinauto import mouse
+
+            mouse.scroll(coords=coords, wheel_dist=wheel_dist)
+            time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
+            res = DesktopActionResult(
+                action="scroll",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=True,
+                window_title=win_info.title,
+                window_handle=win_info.handle,
+                verification_status=VerificationStatus.VERIFIED,
+                verification_notes=f"Scrolled {direction} ({amount}) in '{win_info.title}'.",
+            )
+        except Exception as exc:
+            res = DesktopActionResult(
+                action="scroll",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="semantic_uia",
+                dispatched=True,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Desktop scroll failed.",
+                error_message=str(exc),
+                failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
+            )
+        self._record_step("scroll", f"{direction} ({amount})", res, t0)
+        return res
+
+    def capture_screenshot(
+        self,
+        label: str = "desktop",
+        window_handle: Optional[int] = None,
+        full_screen: bool = True,
+        step_id: Optional[str] = None,
+    ) -> DesktopActionResult:
+        t0 = time.monotonic()
+        try:
+            check_windows_support(require_pywinauto=False)
+            bbox_tuple: Optional[Tuple[int, int, int, int]] = None
+            win_title: Optional[str] = None
+            resolved_handle = window_handle or (None if full_screen else self._active_window_handle)
+
+            if not full_screen and resolved_handle is not None:
+                _, info = self._resolve_window_wrapper(handle=resolved_handle)
+                win_title = info.title
+                if info.bounding_box:
+                    b = info.bounding_box
+                    bbox_tuple = (b.x, b.y, b.x + b.width, b.y + b.height)
+
+            img = capture_pil_screenshot(bbox=bbox_tuple)
+            shots_dir = self.paths.get_run_screenshots_dir(self.run_id)
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            safe_lbl = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (label or "desktop"))[:32]
+            fname = f"{step_id or 'desktop'}_{safe_lbl}_{int(time.time() * 1000)}.png"
+            file_path = shots_dir / fname
+            img.save(str(file_path), format="PNG")
+            byte_size = file_path.stat().st_size
+
+            if self.reporter:
+                self.reporter.register_screenshot(
+                    file_path=file_path,
+                    label=label,
+                    full_page=full_screen,
+                    byte_size=byte_size,
+                    step_id=step_id,
+                    page_url=win_title,
+                )
+
+            evidence = EvidenceReference(
+                evidence_type="screenshot",
+                file_path=str(file_path),
+                description=f"Desktop screenshot ({img.width}x{img.height}, {byte_size} bytes)",
+                metadata={"width": img.width, "height": img.height, "window_handle": resolved_handle},
+            )
+            res = DesktopActionResult(
+                action="screenshot",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="screen_capture",
+                dispatched=True,
+                executed=True,
+                window_title=win_title,
+                window_handle=resolved_handle,
+                verification_status=VerificationStatus.VERIFIED,
+                verification_notes=f"Saved desktop screenshot ({img.width}x{img.height}) to {file_path.name}.",
+                evidence=[evidence],
+                data={"file_path": str(file_path), "width": img.width, "height": img.height},
+            )
+        except Exception as exc:
+            res = DesktopActionResult(
+                action="screenshot",
+                engine=EngineType.WINDOWS_DESKTOP,
+                target_method="screen_capture",
+                dispatched=True,
+                executed=False,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Desktop screenshot capture failed.",
+                error_message=str(exc),
+                failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
+            )
+        self._record_step("screenshot", label, res, t0)
+        return res
