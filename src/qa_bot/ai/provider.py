@@ -37,7 +37,12 @@ SECURITY & SAFETY RULES (NON-NEGOTIABLE):
    - finish (set goal_completed: true|false and completion_summary; set goal_completed=false if a requested element does not exist on the page, and do NOT repeatedly guess non-existent selectors)
 3. NEVER propose arbitrary code, shell commands, JavaScript, or file:// / localhost / internal network URLs.
 4. Set is_consequential=true for any irreversible or sensitive action (purchases, submitting forms with sensitive data, sending messages, deleting data, publishing content).
-5. Return ONLY a single valid JSON object matching this schema (omit or set irrelevant fields to null):
+5. For navigation goals (e.g. clicking every navigation item):
+   - Prefer elements with `is_navigation=true` (or listed in `navigation_summary`) over unrelated action/form buttons.
+   - Always re-identify target elements from the CURRENT observation (do not reuse stale CSS selectors from previous pages).
+   - Skip destinations already listed in `visited_urls` or marked `visited=true` in `navigation_summary` to avoid loops.
+   - Do not click external cross-domain destinations unless authorized.
+6. Return ONLY a single valid JSON object matching this schema (omit or set irrelevant fields to null):
 {
   "action": "click|type|key|hover|scroll|navigate|screenshot|wait|finish",
   "reasoning": "brief explanation of why this step advances or concludes the goal",

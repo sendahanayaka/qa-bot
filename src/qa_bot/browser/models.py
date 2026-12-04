@@ -47,6 +47,51 @@ class ElementInfo(BaseModel):
     bounding_box: Optional[BoundingBox] = None
     selector: Optional[str] = None
     value: Optional[str] = None
+    frame_id: Optional[str] = None
+    accessible_name: str = ""
+    is_navigation: bool = False
+    nav_destination: Optional[str] = None
+
+
+class NavigationItem(BaseModel):
+    """Dynamically discovered navigation item with semantic metadata."""
+
+    label: str
+    role: Optional[str] = None
+    tag: str
+    selector: Optional[str] = None
+    destination: Optional[str] = None
+    in_nav_container: bool = False
+    is_external: bool = False
+    visible: bool = True
+    enabled: bool = True
+
+
+class FrameInfo(BaseModel):
+    """Metadata for a browser frame or iframe in the CDP frame tree."""
+
+    frame_id: str
+    parent_frame_id: Optional[str] = None
+    name: str = ""
+    url: str = ""
+    security_origin: Optional[str] = None
+    is_main_frame: bool = False
+    is_cross_origin: bool = False
+    accessible: bool = True
+
+
+class DownloadRecord(BaseModel):
+    """Metadata for a monitored browser file download."""
+
+    guid: str
+    url: str = ""
+    suggested_filename: str = ""
+    final_filename: Optional[str] = None
+    file_path: Optional[str] = None
+    status: str = "in_progress"  # in_progress, completed, canceled, failed
+    total_bytes: int = 0
+    received_bytes: int = 0
+    error_message: Optional[str] = None
 
 
 class DOMSnapshot(BaseModel):

@@ -2,6 +2,11 @@
 
 import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from qa_bot.ai.agent import TaskGuidedAgent
@@ -11,10 +16,12 @@ from qa_bot.browser.engine import BrowserEngine
 from qa_bot.config.loader import load_config
 from qa_bot.config.settings import QABotConfig
 from qa_bot.core.models import ExecutionEvent, RunRecord
+from qa_bot.core.run_id import generate_run_id
 from qa_bot.core.status import EngineType, EventType, RunStatus
 from qa_bot.desktop.agent import DesktopTaskAgent
 from qa_bot.desktop.engine import WindowsDesktopEngine
 from qa_bot.desktop.ocr import TesseractOCRProvider
+from qa_bot.desktop.platform import check_windows_support
 from qa_bot.history.db import HistoryStore
 from qa_bot.paths.manager import AppPaths
 from qa_bot.reporting.sanitizer import sanitize_dict, sanitize_text
@@ -146,6 +153,7 @@ class QABotClient:
         emit_terminal: bool = False,
         progress_callback: Optional[ProgressCallback] = None,
         total_hint: Optional[float] = None,
+        prefix: str = "browser",
     ) -> RunReporter:
         step_counter = {"n": 0}
 
@@ -168,6 +176,7 @@ class QABotClient:
 
         return RunReporter(
             paths=self.paths,
+            run_id=generate_run_id(prefix=prefix),
             emit_terminal=emit_terminal,
             reports_config=self.config.reports,
             progress_callback=_on_evt if progress_callback else None,
@@ -239,6 +248,7 @@ class QABotClient:
         *,
         progress_callback: Optional[ProgressCallback] = None,
         approval_callback: Optional[Callable[[Any, str], bool]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> RunExecutionResponse:
         """Execute a bounded browser or Windows desktop task using shared TaskGuidedAgent / DesktopTaskAgent."""
         safety_cfg = self.config.safety.model_copy(
@@ -271,15 +281,20 @@ class QABotClient:
         )
         effective_approval = approval_callback or (lambda _a, _t: bool(request.approve_consequential))
 
-        reporter = self._make_reporter(progress_callback=progress_callback, total_hint=float(request.max_steps))
+        reporter = self._make_reporter(
+            progress_callback=progress_callback,
+            total_hint=float(request.max_steps),
+            prefix="desktop" if request.mode == "desktop" else "browser",
+        )
 
         if request.mode == "browser":
             assert safe_url is not None
             browser_cfg = self.config.browser.model_copy()
             if request.headless is not None:
                 browser_cfg.headless = request.headless
+            if request.browser_channel:
+                browser_cfg.channel = request.browser_channel
             engine = BrowserEngine(paths=self.paths, config=browser_cfg, run_id=reporter.run_id, reporter=reporter)
-            engine.start(initial_url="about:blank")
             try:
                 agent = TaskGuidedAgent(
                     engine=engine,
@@ -288,12 +303,13 @@ class QABotClient:
                     reporter=reporter,
                     approval_callback=effective_approval,
                     allow_local=request.allow_local,
+                    cancel_event=cancel_event,
                 )
                 res = agent.run(url=safe_url, goal=request.goal, max_steps=request.max_steps)
                 return _build_execution_response(
                     reporter.record,
                     summary=res.summary,
-                    stop_reason=res.stop_reason,
+                    stop_reason=getattr(res, "stop_reason", None),
                 )
             finally:
                 engine.close(keep_open=False, run_status=reporter.record.status)
@@ -301,34 +317,166 @@ class QABotClient:
         # Desktop mode
         if not request.window_title and request.window_handle is None:
             raise SDKValidationError("Desktop task mode requires 'window_title' or 'window_handle'.")
-        d_engine = WindowsDesktopEngine(
-            paths=self.paths,
-            config=self.config.desktop,
-            run_id=reporter.run_id,
-            reporter=reporter,
+        check_windows_support(require_pywinauto=True)
+        desktop_cfg = self.config.desktop.model_copy()
+        if request.desktop_backend:
+            desktop_cfg.backend = request.desktop_backend
+        if request.ocr_enabled is not None:
+            desktop_cfg.ocr_enabled = request.ocr_enabled
+
+        reporter.start_run(
+            initial_url=request.window_title or (f"hwnd:{request.window_handle}" if request.window_handle else "desktop")
         )
-        router = HybridEngineRouter(
-            desktop_engine=d_engine,
-            ocr_provider=TesseractOCRProvider(tesseract_cmd=self.config.desktop.tesseract_cmd),
-            desktop_config=self.config.desktop,
-            reporter=reporter,
+        reporter.emit_event(
+            EventType.LOG_EMITTED,
+            f"Initializing Windows desktop backend ({desktop_cfg.backend})...",
+            terminal_tag="DESKTOP",
         )
-        d_agent = DesktopTaskAgent(
-            desktop_engine=d_engine,
-            router=router,
-            provider=provider,
-            safety=safety_cfg,
-            reporter=reporter,
-            approval_callback=effective_approval,
-        )
-        res_d = d_agent.run(
-            goal=request.goal,
-            window_title=request.window_title,
-            window_handle=request.window_handle,
-            max_steps=request.max_steps,
-            timeout_seconds=float(request.timeout_seconds),
-        )
-        return _build_execution_response(reporter.record, summary=res_d.summary)
+        try:
+            d_engine = WindowsDesktopEngine(
+                paths=self.paths,
+                config=desktop_cfg,
+                run_id=reporter.run_id,
+                reporter=reporter,
+            )
+            resolved_title = self._resolve_or_launch_desktop_target(
+                d_engine,
+                window_title=request.window_title,
+                window_handle=request.window_handle,
+                allowed_apps=safety_cfg.allowed_apps,
+                cancel_event=cancel_event,
+            )
+            router = HybridEngineRouter(
+                desktop_engine=d_engine,
+                ocr_provider=TesseractOCRProvider(tesseract_cmd=desktop_cfg.tesseract_cmd),
+                desktop_config=desktop_cfg,
+                reporter=reporter,
+            )
+            d_agent = DesktopTaskAgent(
+                desktop_engine=d_engine,
+                router=router,
+                provider=provider,
+                safety=safety_cfg,
+                reporter=reporter,
+                approval_callback=effective_approval,
+                cancel_event=cancel_event,
+            )
+            res_d = d_agent.run(
+                goal=request.goal,
+                window_title=resolved_title,
+                window_handle=request.window_handle,
+                max_steps=request.max_steps,
+                timeout_seconds=float(request.timeout_seconds),
+            )
+            return _build_execution_response(reporter.record, summary=res_d.summary)
+        except Exception as exc:
+            if reporter.record.status == RunStatus.RUNNING:
+                reporter.finalize(status=RunStatus.FAILED, error_summary=sanitize_text(str(exc)))
+            raise
+
+    @staticmethod
+    def _resolve_or_launch_desktop_target(
+        d_engine: WindowsDesktopEngine,
+        *,
+        window_title: Optional[str],
+        window_handle: Optional[int],
+        allowed_apps: List[str],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[str]:
+        """Resolve an open desktop window, or safely launch a local executable if not already open."""
+        if window_handle is not None or not window_title:
+            return window_title
+
+        cleaned = re.sub(r"^(?:open|launch|start)\s+(?:windows\s+)?", "", window_title.strip(), flags=re.IGNORECASE).strip()
+        candidates = [window_title.strip()]
+        if cleaned and cleaned.lower() != window_title.strip().lower():
+            candidates.append(cleaned)
+
+        for cand in candidates:
+            if cancel_event and cancel_event.is_set():
+                raise SDKValidationError("Desktop startup cancelled by user.")
+            try:
+                win = d_engine.select_window(title=cand)
+                return win.title or cand
+            except Exception:
+                continue
+
+        # Attempt safe non-shell launch only when cleaned token is a clean executable name
+        launched = False
+        if cleaned and re.fullmatch(r"[A-Za-z0-9._-]+", cleaned):
+            exe = shutil.which(cleaned) or shutil.which(f"{cleaned}.exe")
+            if exe:
+                exe_name = Path(exe).name.lower()
+                if allowed_apps and exe_name not in [a.lower() for a in allowed_apps]:
+                    raise SDKValidationError(f"Application '{exe_name}' is not in safety.allowed_apps.")
+                subprocess.Popen([exe], shell=False)
+                launched = True
+
+        # Fallback: dynamically discover installed Windows Start Menu / UWP apps via Get-StartApps
+        if not launched and cleaned:
+            app_entry = QABotClient._find_start_app(cleaned)
+            if app_entry:
+                app_name, app_id = app_entry
+                if allowed_apps and app_name.lower() not in [a.lower() for a in allowed_apps]:
+                    raise SDKValidationError(f"Application '{app_name}' is not in safety.allowed_apps.")
+                if re.fullmatch(r"[A-Za-z0-9._!\\{}\-\s()]+", app_id):
+                    subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"], shell=False)
+                    launched = True
+
+        if launched:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if cancel_event and cancel_event.is_set():
+                    raise SDKValidationError("Desktop startup cancelled by user.")
+                time.sleep(0.3)
+                for cand in candidates:
+                    try:
+                        win = d_engine.select_window(title=cand)
+                        return win.title or cand
+                    except Exception:
+                        continue
+
+        return cleaned or window_title
+
+    @staticmethod
+    def _find_start_app(app_query: str) -> Optional[tuple[str, str]]:
+        """Dynamically query Windows Start Menu apps (Get-StartApps) by display name."""
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return None
+            raw = json.loads(proc.stdout)
+            entries = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+        except Exception:
+            return None
+
+        needle = app_query.strip().lower()
+        exact: Optional[tuple[str, str]] = None
+        partial: Optional[tuple[str, str]] = None
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("Name") or "").strip()
+            app_id = str(item.get("AppID") or "").strip()
+            if not name or not app_id:
+                continue
+            nl = name.lower()
+            if nl == needle:
+                exact = (name, app_id)
+                break
+            if needle in nl and partial is None:
+                partial = (name, app_id)
+        return exact or partial
 
     def replay_workflow(
         self,

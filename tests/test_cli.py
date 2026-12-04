@@ -73,13 +73,42 @@ def test_test_command_help():
     assert "--goal" in result.output
 
 
-def test_test_command_execution():
+def test_test_command_execution(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from qa_bot.ai.models import GuidedTestResult
+    from qa_bot.core.status import RunStatus
+
+    fake_agent = MagicMock()
+    fake_agent.run.return_value = GuidedTestResult(
+        run_id="run_test_cli_1",
+        status=RunStatus.COMPLETED,
+        goal="Check login button",
+        goal_verified=True,
+        steps_executed=1,
+        summary="Verified",
+    )
+    monkeypatch.setattr("qa_bot.cli.test.OpenRouterProvider", lambda **kw: MagicMock())
+    monkeypatch.setattr("qa_bot.cli.test.BrowserEngine", lambda **kw: MagicMock())
+    monkeypatch.setattr("qa_bot.cli.test.TaskGuidedAgent", lambda **kw: fake_agent)
+
     runner = CliRunner()
-    result = runner.invoke(cli, ["test", "--url", "https://example.com", "--goal", "Check login button"])
-    assert result.exit_code == 0
-    assert "Task-Guided Testing target" in result.output
-    assert "Check login button" in result.output
-    assert "qa-bot test guided" in result.output
+    # Direct invocation: qa-bot test --url ... --goal ...
+    res_direct = runner.invoke(
+        cli,
+        ["--data-dir", str(tmp_path), "test", "--url", "https://example.com", "--goal", "Check login button"],
+    )
+    assert res_direct.exit_code == 0, res_direct.output
+    assert "Task-Guided Test" in res_direct.output
+    assert "Check login button" in res_direct.output
+
+    # Backward-compatible invocation: qa-bot test guided --url ... --goal ...
+    res_guided = runner.invoke(
+        cli,
+        ["--data-dir", str(tmp_path), "test", "guided", "--url", "https://example.com", "--goal", "Check login button"],
+    )
+    assert res_guided.exit_code == 0, res_guided.output
+    assert "Task-Guided Test" in res_guided.output
+    assert fake_agent.run.call_count == 2
 
 
 def test_test_command_missing_goal():

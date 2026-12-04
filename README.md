@@ -85,14 +85,17 @@ qa-bot scan --url https://example.com --max-pages 5 --allow-domain www.iana.org
 ### PowerShell Examples: Task-Guided Testing
 
 ```powershell
-# Headed Chrome goal verification
+# Direct invocation (recommended)
+qa-bot test --url https://example.com --goal "Check whether the heading is visible and inspect the page"
+
+# Backward-compatible 'guided' subcommand
 qa-bot test guided --url https://example.com --goal "Check whether the heading is visible and inspect the page"
 
 # Allow explicit cross-domain navigation
-qa-bot test guided --url https://example.com --goal "Click Learn more and inspect the destination page" --allow-domain www.iana.org
+qa-bot test --url https://example.com --goal "Click Learn more and inspect the destination page" --allow-domain www.iana.org
 
 # Headless run
-qa-bot test guided --url https://example.com --goal "Verify page title" --headless
+qa-bot test --url https://example.com --goal "Verify page title" --headless
 ```
 
 ---
@@ -213,3 +216,74 @@ See [docs/PHASE8_SDK_AND_MCP.md](docs/PHASE8_SDK_AND_MCP.md) for MCP client JSON
 - **Locked Windows Desktop**: `mouse.scroll`, `mouse.click`, and `ImageGrab.grab` are blocked by Windows security when the session is locked (`"There is no active desktop required for moving mouse cursor!"` / `"screen grab failed"`). Run desktop/integration commands in an unlocked interactive session.
 - **Tesseract Binary**: OCR fallback requires `tesseract.exe` installed separately; semantic Windows UIA works without it.
 - **Non-Interactive MCP Approvals**: MCP tool calls set `approve_consequential=False` and refuse unapproved consequential actions.
+
+---
+
+## Browser Frames, Downloads & Visual Regression (Phase 10)
+
+- **Browser Frames**: `BrowserEngine` supports `list_frames()`, `inspect_frame(frame_id)`, `navigate_frame(frame_id, url)`, and `frame_id` targeting on `find_elements`, `click`, and `type_text` via CDP isolated worlds (`Page.getFrameTree` / `Page.createIsolatedWorld`), enforcing cross-origin isolation.
+- **Download Monitoring**: CDP `Browser.setDownloadBehavior`, `Page.downloadWillBegin`, and `Page.downloadProgress` restrict downloads to `runs/<run_id>/downloads/`, sanitize filenames against path traversal, deduplicate collisions, and record download metadata in HTML/JSON reports.
+- **Visual Regression**: Pixel-level comparison using Pillow (`qa_bot.reporting.visual`), clearly distinguished from functional correctness:
+
+```powershell
+# Save a run's latest screenshot as a named baseline
+qa-bot reports baseline <run_id> --name homepage
+
+# Compare a subsequent run or PNG against the baseline
+qa-bot reports visual-diff homepage <run_id_or_png_path> --threshold 1.0 --diff-out diff.png
+```
+
+---
+
+## Benchmarks
+
+Run the reproducible local benchmark suite:
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks/run_benchmarks.py
+```
+
+Observed results on Windows (`win32`, Python `3.13.15`):
+
+| Benchmark | Iterations | Success Rate | Avg (ms) | P95 (ms) | Peak Mem (KB) |
+|---|---:|---:|---:|---:|---:|
+| `visual_diff_1280x720` | 10 | 100.0% | 41.349 | 44.390 | 86.29 |
+| `report_gen_50_steps_html_json` | 20 | 100.0% | 19.414 | 22.248 | 199.88 |
+| `sqlite_history_save_and_get` | 25 | 100.0% | 8.672 | 10.339 | 119.31 |
+| `workflow_save_load_roundtrip` | 25 | 100.0% | 5.943 | 3.670 | 23.68 |
+| `secret_sanitization_dict_and_text` | 100 | 100.0% | 0.080 | 0.081 | 4.27 |
+
+---
+
+## Release Checklist
+
+- [x] `qa-bot` and `qa-bot-mcp` entry points installed and verified in `.venv`
+- [x] Unit & security regression suites passing (`-m "not browser_integration and not windows_integration"`)
+- [x] Real-browser CDP integration tests passing (`-m browser_integration`)
+- [x] Reproducible benchmark suite verified (`benchmarks/run_benchmarks.py`)
+- [ ] External live OpenRouter & external MCP host smoke test (manual, requires API key & host client)
+- [ ] Version bump in `pyproject.toml` (`0.1.0` → `0.2.0` or `1.0.0`) prior to tagging release
+
+---
+
+## Web Dashboard (FastAPI + React)
+
+Start the thin FastAPI backend (optionally set `QA_BOT_API_TOKEN` for Bearer authentication):
+
+```powershell
+qa-bot web serve --host 127.0.0.1 --port 8000
+```
+
+Start the React + Vite frontend in development mode:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Or build the static frontend (`npm run build` in `frontend/`) and serve it directly from FastAPI:
+
+```powershell
+qa-bot web serve --static-dir frontend/dist
+```

@@ -137,9 +137,10 @@ class RunReporter:
         if initial_url and not self.record.initial_url:
             self.record.initial_url = sanitize_text(initial_url)
         self.record.status = RunStatus.RUNNING
+        run_kind = "desktop" if self.run_id.startswith("desktop_") else "browser"
         self.emit_event(
             EventType.RUN_STARTED,
-            f"Starting browser run: {self.run_id}",
+            f"Starting {run_kind} run: {self.run_id}",
             payload={"initial_url": self.record.initial_url},
             terminal_tag="RUN",
         )

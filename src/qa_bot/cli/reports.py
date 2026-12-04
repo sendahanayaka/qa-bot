@@ -11,6 +11,7 @@ import webbrowser
 import click
 
 from qa_bot.paths.manager import AppPaths
+from qa_bot.reporting.visual import compare_screenshots, save_baseline
 from qa_bot.utils.formatting import format_table
 
 
@@ -235,3 +236,92 @@ def open_report(ctx: click.Context, run_id: str) -> None:
         os.startfile(str(html_path))  # type: ignore[attr-defined]
     else:
         webbrowser.open(html_path.as_uri())
+
+
+@reports_group.command(name="baseline")
+@click.argument("run_id")
+@click.option("--name", "-n", default=None, help="Baseline name (defaults to <run_id>).")
+@click.option("--screenshot", "-s", default=None, help="Screenshot filename in the run's screenshots dir (defaults to latest).")
+@click.pass_context
+def save_visual_baseline(ctx: click.Context, run_id: str, name: str | None, screenshot: str | None) -> None:
+    """Save a screenshot from a run as a named visual regression baseline."""
+    paths: AppPaths = ctx.obj.get("paths", AppPaths())
+    _resolve_safe_run_dir(paths, run_id)
+    shots_dir = paths.get_run_screenshots_dir(run_id)
+    if not shots_dir.is_dir():
+        raise click.ClickException(f"No screenshots directory found for run '{run_id}'.")
+
+    if screenshot:
+        src = (shots_dir / Path(screenshot).name).resolve()
+        if not src.is_file():
+            raise click.ClickException(f"Screenshot '{screenshot}' not found in {shots_dir}.")
+    else:
+        pngs = sorted(shots_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
+        if not pngs:
+            raise click.ClickException(f"No PNG screenshots found in {shots_dir}.")
+        src = pngs[-1]
+
+    safe_name = Path(name or run_id).name
+    if not safe_name.lower().endswith(".png"):
+        safe_name = f"{safe_name}.png"
+    baseline_path = paths.base_dir / "baselines" / safe_name
+    saved = save_baseline(src, baseline_path)
+    click.echo(f"Saved visual baseline: {saved} (from {src.name})")
+
+
+@reports_group.command(name="visual-diff")
+@click.argument("baseline")
+@click.argument("current")
+@click.option("--threshold", type=float, default=1.0, show_default=True, help="Max allowed diff percentage.")
+@click.option("--diff-out", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Optional path to save diff PNG.")
+@click.option("--json-out", is_flag=True, help="Print structured JSON result.")
+@click.option("--fail-on-diff", is_flag=True, help="Exit non-zero if visual diff exceeds threshold.")
+@click.pass_context
+def visual_diff_cmd(
+    ctx: click.Context,
+    baseline: str,
+    current: str,
+    threshold: float,
+    diff_out: Path | None,
+    json_out: bool,
+    fail_on_diff: bool,
+) -> None:
+    """Compare a current screenshot (path or run_id) against a baseline (path or baseline name)."""
+    paths: AppPaths = ctx.obj.get("paths", AppPaths())
+
+    b_candidate = Path(baseline)
+    if not b_candidate.is_file():
+        safe_b = Path(baseline).name
+        if not safe_b.lower().endswith(".png"):
+            safe_b = f"{safe_b}.png"
+        b_candidate = paths.base_dir / "baselines" / safe_b
+    if not b_candidate.is_file():
+        raise click.ClickException(f"Baseline '{baseline}' not found.")
+
+    c_candidate = Path(current)
+    if not c_candidate.is_file():
+        shots_dir = paths.get_run_screenshots_dir(current)
+        if shots_dir.is_dir():
+            pngs = sorted(shots_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
+            if pngs:
+                c_candidate = pngs[-1]
+    if not c_candidate.is_file():
+        raise click.ClickException(f"Current screenshot '{current}' not found.")
+
+    res = compare_screenshots(
+        baseline_path=b_candidate,
+        current_path=c_candidate,
+        diff_output_path=diff_out,
+        threshold_percentage=threshold,
+    )
+    if json_out:
+        click.echo(res.model_dump_json(indent=2))
+    else:
+        status = "PASS" if res.passed else "FAIL"
+        click.echo(f"Visual Diff: {status} ({res.diff_percentage:.4f}% changed, threshold {res.threshold_percentage:.4f}%)")
+        click.echo(f"Notes:       {res.notes}")
+        if res.diff_path:
+            click.echo(f"Diff Image:  {res.diff_path}")
+
+    if fail_on_diff and not res.passed:
+        raise click.ClickException("Visual regression check failed.")

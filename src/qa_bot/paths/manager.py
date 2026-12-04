@@ -180,6 +180,13 @@ class AppPaths:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def get_run_downloads_dir(self, run_id: str, create: bool = False) -> Path:
+        """Get the restricted downloads directory for a specific run."""
+        path = self.resolve_run_dir_safe(run_id) / "downloads"
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
     def get_run_logs_dir(self, run_id: str, create: bool = False) -> Path:
         """Get the logs directory for a specific run."""
         path = self.resolve_run_dir_safe(run_id) / "logs"

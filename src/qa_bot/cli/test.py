@@ -22,17 +22,44 @@ from qa_bot.utils.formatting import validate_url
 @click.option("--url", "-u", type=str, help="Target website URL.")
 @click.option("--goal", "-g", type=str, help="Natural-language goal or test instructions for the agent.")
 @click.option("--app", "-a", type=str, help="Target native Windows application name or path.")
+@click.option("--model", "-m", type=str, help="Override OpenRouter model identifier.")
+@click.option("--browser", "-b", "browser_channel", type=click.Choice(["chrome", "edge", "auto"], case_sensitive=False), help="Browser channel to launch.")
+@click.option("--headless", is_flag=True, default=None, help="Run in headless mode (default is visible/headed).")
+@click.option("--max-steps", type=int, help="Maximum agent steps (bounded by safety config).")
+@click.option("--timeout", type=int, help="Maximum run timeout in seconds (bounded by safety config).")
+@click.option("--allow-local", is_flag=True, default=False, help="Allow localhost/private IP URLs for local testing.")
+@click.option(
+    "--allow-domain",
+    "allow_domains",
+    multiple=True,
+    type=str,
+    help="Authorize an additional domain for cross-domain navigation (repeatable).",
+)
+@click.option("--keep-open", is_flag=True, default=False, help="Keep browser open after run completes.")
 @click.pass_context
-def test_group(ctx: click.Context, url: str | None, goal: str | None, app: str | None) -> None:
+def test_group(
+    ctx: click.Context,
+    url: str | None,
+    goal: str | None,
+    app: str | None,
+    model: Optional[str],
+    browser_channel: Optional[str],
+    headless: Optional[bool],
+    max_steps: Optional[int],
+    timeout: Optional[int],
+    allow_local: bool,
+    allow_domains: Tuple[str, ...],
+    keep_open: bool,
+) -> None:
     """Task-Guided Testing: execute natural-language goals and verify outcomes.
 
-    Use 'qa-bot test guided --url <URL> --goal <GOAL>' to run AI-assisted browser testing.
+    Run directly with 'qa-bot test --url <URL> --goal <GOAL>' or via 'qa-bot test guided'.
     """
     if ctx.invoked_subcommand is not None:
         return
 
     if not url and not app:
-        click.echo("Usage: qa-bot test guided --url <URL> --goal <GOAL> [OPTIONS]")
+        click.echo("Usage: qa-bot test --url <URL> --goal <GOAL> [OPTIONS]")
         click.echo("Run 'qa-bot test --help' or 'qa-bot test guided --help' for details.")
         return
 
@@ -42,11 +69,23 @@ def test_group(ctx: click.Context, url: str | None, goal: str | None, app: str |
     if not goal:
         raise click.BadParameter("A natural-language goal is required when invoking test.", param_hint="--goal")
 
-    target = url or app
-    target_type = "URL" if url else "Desktop App"
-    click.echo(f"Task-Guided Testing target ({target_type}): {target}")
-    click.echo(f"  Goal: {goal}")
-    click.echo("\n[Notice] Use 'qa-bot test guided --url <URL> --goal <GOAL>' to execute AI-assisted browser testing.")
+    if app and not url:
+        raise click.ClickException("For Windows desktop apps, use 'qa-bot desktop test --goal <GOAL> --window-title <TITLE>'.")
+
+    assert url is not None
+    ctx.invoke(
+        guided_test,
+        url=url,
+        goal=goal,
+        model=model,
+        browser_channel=browser_channel,
+        headless=headless,
+        max_steps=max_steps,
+        timeout=timeout,
+        allow_local=allow_local,
+        allow_domains=allow_domains,
+        keep_open=keep_open,
+    )
 
 
 def _interactive_approval(action: ProposedAction, reason: str) -> bool:

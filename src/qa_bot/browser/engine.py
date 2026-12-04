@@ -27,7 +27,10 @@ from qa_bot.browser.models import (
     BoundingBox,
     BrowserTarget,
     DOMSnapshot,
+    DownloadRecord,
     ElementInfo,
+    FrameInfo,
+    NavigationItem,
     ScreenshotResult,
 )
 from qa_bot.config.settings import BrowserConfig
@@ -144,9 +147,48 @@ function __qaInspectElement(el) {
     }
 
     const rawText = (el.innerText || el.textContent || el.value || '').trim().replace(/\s+/g, ' ');
+    const imgAlt = el.querySelector && el.querySelector('img[alt]') ? (el.querySelector('img[alt]').getAttribute('alt') || '') : '';
+    const accessibleName = (
+        attrs['aria-label'] ||
+        attrs['title'] ||
+        rawText ||
+        imgAlt ||
+        ''
+    ).trim().replace(/\s+/g, ' ').slice(0, 200);
+
+    const inNavContainer = !!(el.closest && el.closest('nav, [role="navigation"], [role="menubar"], [role="menu"], [role="tablist"], header'));
+    const rawHref = (tag === 'a' && el.getAttribute('href')) ? el.getAttribute('href').trim() : '';
+    const routeAttr = attrs['data-href'] || attrs['data-to'] || attrs['to'] || '';
+    let navDestination = null;
+    if (rawHref && !rawHref.startsWith('mailto:') && !rawHref.startsWith('tel:') && !rawHref.startsWith('javascript:') && rawHref !== '#') {
+        try {
+            navDestination = new URL(rawHref, window.location.href).href;
+        } catch (e) {
+            navDestination = rawHref;
+        }
+    } else if (routeAttr && !routeAttr.startsWith('javascript:')) {
+        try {
+            navDestination = new URL(routeAttr, window.location.href).href;
+        } catch (e) {
+            navDestination = routeAttr;
+        }
+    }
+
+    const inputTypeAttr = (attrs['type'] || '').toLowerCase();
+    const inForm = !!(el.closest && el.closest('form'));
+    const isNavRole = role === 'link' || role === 'menuitem' || role === 'tab';
+    const isNav = Boolean(
+        (tag === 'a' && navDestination) ||
+        (isNavRole && !editable && tag !== 'input') ||
+        (inNavContainer && (tag === 'button' || role === 'button' || el.hasAttribute('onclick')) && inputTypeAttr !== 'submit' && !inForm)
+    );
+
     return {
         tag: tag,
         text: rawText.slice(0, 300),
+        accessible_name: accessibleName,
+        is_navigation: isNav,
+        nav_destination: navDestination,
         attributes: attrs,
         role: role || null,
         visible: visible,
@@ -202,6 +244,8 @@ class BrowserEngine:
         self._step_counter = 0
         self._last_url: Optional[str] = None
         self._session_healthy: bool = True
+        self._downloads: Dict[str, DownloadRecord] = {}
+        self._download_dir: Optional[Path] = None
 
     @property
     def is_connected(self) -> bool:
@@ -450,6 +494,12 @@ class BrowserEngine:
                 self.reporter.record_warning(f"Browser {dlg_type} dialog opened: {dlg_msg}")
 
         client.on_event("Page.javascriptDialogOpening", _on_js_dialog)
+        client.on_event("Page.downloadWillBegin", self._on_download_will_begin)
+        client.on_event("Page.downloadProgress", self._on_download_progress)
+        try:
+            self.configure_downloads()
+        except Exception as exc:
+            logger.debug("Download behavior configuration skipped/failed: %s", exc)
 
     def list_targets(self) -> List[BrowserTarget]:
         """List all discoverable browser targets (tabs, pages)."""
@@ -533,16 +583,20 @@ class BrowserEngine:
         expression: str,
         return_by_value: bool = True,
         timeout: Optional[float] = None,
+        context_id: Optional[int] = None,
     ) -> Any:
-        """Evaluate JavaScript in the active page context via CDP Runtime.evaluate."""
+        """Evaluate JavaScript in the active page or frame context via CDP Runtime.evaluate."""
         client = self._ensure_client()
+        params: Dict[str, Any] = {
+            "expression": expression,
+            "returnByValue": return_by_value,
+            "awaitPromise": True,
+        }
+        if context_id is not None:
+            params["contextId"] = context_id
         result = client.send_command(
             "Runtime.evaluate",
-            {
-                "expression": expression,
-                "returnByValue": return_by_value,
-                "awaitPromise": True,
-            },
+            params,
             timeout=timeout,
         )
         if "exceptionDetails" in result:
@@ -554,6 +608,363 @@ class BrowserEngine:
 
         remote_obj = result.get("result", {})
         return remote_obj.get("value")
+
+    def list_frames(self) -> List[FrameInfo]:
+        """List all frames in the current page via CDP Page.getFrameTree."""
+        client = self._ensure_client()
+        res = client.send_command("Page.getFrameTree")
+        tree = res.get("frameTree") if isinstance(res, dict) else None
+        if not isinstance(tree, dict):
+            return []
+
+        root_frame = tree.get("frame", {})
+        main_origin = str(root_frame.get("securityOrigin") or "")
+        frames: List[FrameInfo] = []
+
+        def _walk(node: Dict[str, Any], is_root: bool = False) -> None:
+            f = node.get("frame") or {}
+            fid = str(f.get("id") or "")
+            if fid:
+                origin = str(f.get("securityOrigin") or "")
+                cross_origin = bool(
+                    not is_root
+                    and main_origin
+                    and origin
+                    and origin != "://"
+                    and origin != main_origin
+                )
+                frames.append(
+                    FrameInfo(
+                        frame_id=fid,
+                        parent_frame_id=f.get("parentId"),
+                        name=str(f.get("name") or ""),
+                        url=str(f.get("url") or ""),
+                        security_origin=origin or None,
+                        is_main_frame=is_root,
+                        is_cross_origin=cross_origin,
+                        accessible=not cross_origin,
+                    )
+                )
+            for child in node.get("childFrames") or []:
+                if isinstance(child, dict):
+                    _walk(child, is_root=False)
+
+        _walk(tree, is_root=True)
+        return frames
+
+    def _get_frame_context_id(self, frame_id: str) -> int:
+        """Resolve an isolated execution context ID for a same-origin accessible frame."""
+        frames = self.list_frames()
+        target_frame = next((f for f in frames if f.frame_id == frame_id), None)
+        if target_frame is None:
+            raise BrowserError(f"Frame '{frame_id}' was not found or has detached.")
+        if target_frame.is_main_frame:
+            # Main frame can evaluate directly without isolated world if needed,
+            # or use createIsolatedWorld. Using createIsolatedWorld keeps it uniform.
+            pass
+        if target_frame.is_cross_origin or not target_frame.accessible:
+            raise BrowserError(
+                f"Frame '{frame_id}' is cross-origin ({target_frame.security_origin}) "
+                "and blocked by cross-origin isolation."
+            )
+
+        client = self._ensure_client()
+        try:
+            res = client.send_command(
+                "Page.createIsolatedWorld",
+                {"frameId": frame_id, "worldName": "qa_bot_frame"},
+            )
+        except (CDPProtocolError, CDPTimeoutError, CDPConnectionError) as exc:
+            raise BrowserError(f"Failed to access frame '{frame_id}': {exc}") from exc
+
+        ctx_id = res.get("executionContextId") if isinstance(res, dict) else None
+        if not isinstance(ctx_id, int):
+            raise BrowserError(f"No executionContextId returned for frame '{frame_id}'.")
+        return ctx_id
+
+    def _evaluate_in_frame(
+        self,
+        expression: str,
+        frame_id: Optional[str] = None,
+        return_by_value: bool = True,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """Evaluate JS either in the main page or in a specific accessible frame."""
+        if not frame_id:
+            return self._evaluate(expression, return_by_value=return_by_value, timeout=timeout)
+        ctx_id = self._get_frame_context_id(frame_id)
+        return self._evaluate(
+            expression,
+            return_by_value=return_by_value,
+            timeout=timeout,
+            context_id=ctx_id,
+        )
+
+    def _get_frame_viewport_offset(self, frame_id: Optional[str]) -> Tuple[float, float]:
+        """Compute viewport (x, y) offset of a child frame relative to the main document."""
+        if not frame_id:
+            return 0.0, 0.0
+        frames = self.list_frames()
+        frame_map = {f.frame_id: f for f in frames}
+        cur = frame_map.get(frame_id)
+        if not cur or cur.is_main_frame:
+            return 0.0, 0.0
+
+        client = self._ensure_client()
+        offset_x = 0.0
+        offset_y = 0.0
+        visited = set()
+        while cur and not cur.is_main_frame and cur.frame_id not in visited:
+            visited.add(cur.frame_id)
+            try:
+                owner = client.send_command("DOM.getFrameOwner", {"frameId": cur.frame_id})
+                backend_id = owner.get("backendNodeId") if isinstance(owner, dict) else None
+                if backend_id:
+                    resolved = client.send_command("DOM.resolveNode", {"backendNodeId": backend_id})
+                    obj = resolved.get("object", {}) if isinstance(resolved, dict) else {}
+                    obj_id = obj.get("objectId")
+                    if obj_id:
+                        rect_res = client.send_command(
+                            "Runtime.callFunctionOn",
+                            {
+                                "objectId": obj_id,
+                                "functionDeclaration": "function() { const r = this.getBoundingClientRect(); return { x: r.left, y: r.top }; }",
+                                "returnByValue": True,
+                            },
+                        )
+                        val = rect_res.get("result", {}).get("value", {}) if isinstance(rect_res, dict) else {}
+                        offset_x += float(val.get("x") or 0.0)
+                        offset_y += float(val.get("y") or 0.0)
+            except Exception:
+                pass
+            cur = frame_map.get(cur.parent_frame_id) if cur.parent_frame_id else None
+        return offset_x, offset_y
+
+    def inspect_frame(self, frame_id: str, max_elements: int = 80) -> DOMSnapshot:
+        """Capture a structured DOM snapshot inside a specific accessible frame."""
+        script = f"""(() => {{
+            {_JS_ELEMENT_SERIALIZER}
+            const candidates = Array.from(document.querySelectorAll(
+                'a, button, input, select, textarea, [role], [onclick], h1, h2, h3, label'
+            ));
+            const elements = [];
+            for (const el of candidates) {{
+                const info = __qaInspectElement(el);
+                if (info && info.visible) {{
+                    info.frame_id = {json.dumps(frame_id)};
+                    elements.push(info);
+                }}
+                if (elements.length >= {int(max_elements)}) break;
+            }}
+            const bodyText = document.body ? (document.body.innerText || '').trim().replace(/\\s+/g, ' ') : '';
+            return {{
+                url: window.location.href,
+                title: document.title || '',
+                ready_state: document.readyState || '',
+                text_preview: bodyText.slice(0, 500),
+                elements: elements
+            }};
+        }})()"""
+        raw = self._evaluate_in_frame(script, frame_id=frame_id)
+        return DOMSnapshot.model_validate(raw)
+
+    def navigate_frame(self, frame_id: str, url: str) -> ActionResult:
+        """Navigate a specific frame to a new URL."""
+        lowered = url.strip().lower()
+        if lowered.startswith(("javascript:", "vbscript:")):
+            return ActionResult(
+                action="navigate_frame",
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Blocked unsafe script URL scheme for frame navigation.",
+                error_message=f"Unsafe URL scheme: {url}",
+                failure_category=FailureCategory.NAVIGATION_ERROR,
+            )
+
+        frames = self.list_frames()
+        target_frame = next((f for f in frames if f.frame_id == frame_id), None)
+        if target_frame is None:
+            return ActionResult(
+                action="navigate_frame",
+                verification_status=VerificationStatus.FAILED,
+                verification_notes=f"Frame '{frame_id}' not found or detached.",
+                error_message=f"Frame '{frame_id}' not found.",
+                failure_category=FailureCategory.TARGET_NOT_FOUND,
+            )
+
+        client = self._ensure_client()
+        try:
+            nav_res = client.send_command("Page.navigate", {"url": url, "frameId": frame_id})
+        except (CDPTimeoutError, CDPProtocolError, CDPConnectionError) as exc:
+            return ActionResult(
+                action="navigate_frame",
+                dispatched=True,
+                executed=False,
+                before_url=target_frame.url,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes="Frame navigation command failed.",
+                error_message=str(exc),
+                failure_category=FailureCategory.NAVIGATION_ERROR,
+            )
+
+        if isinstance(nav_res, dict) and "errorText" in nav_res:
+            return ActionResult(
+                action="navigate_frame",
+                dispatched=True,
+                executed=False,
+                before_url=target_frame.url,
+                verification_status=VerificationStatus.FAILED,
+                verification_notes=f"Frame navigation error: {nav_res['errorText']}",
+                error_message=str(nav_res["errorText"]),
+                failure_category=FailureCategory.NAVIGATION_ERROR,
+            )
+
+        time.sleep(0.25)
+        updated_frames = self.list_frames()
+        updated = next((f for f in updated_frames if f.frame_id == frame_id), None)
+        after_url = updated.url if updated else url
+        return ActionResult(
+            action="navigate_frame",
+            dispatched=True,
+            executed=True,
+            before_url=target_frame.url,
+            after_url=after_url,
+            verification_status=VerificationStatus.VERIFIED,
+            verification_notes=f"Navigated frame '{frame_id}' to {after_url}.",
+            data={"frame_id": frame_id, "url": after_url},
+        )
+
+    def configure_downloads(
+        self,
+        download_dir: Optional[Path] = None,
+        behavior: str = "allow",
+    ) -> Path:
+        """Configure CDP browser download behavior restricted to the run's downloads directory."""
+        allowed_root = self.paths.base_dir.resolve()
+        default_dir = self.paths.get_run_downloads_dir(self.run_id, create=True).resolve()
+        target_dir = (download_dir.resolve() if download_dir is not None else default_dir)
+
+        try:
+            target_dir.relative_to(allowed_root)
+        except ValueError as exc:
+            raise BrowserError(
+                f"Download directory '{target_dir}' is outside allowed workspace '{allowed_root}'."
+            ) from exc
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        self._download_dir = target_dir
+
+        client = self._ensure_client()
+        client.send_command(
+            "Browser.setDownloadBehavior",
+            {
+                "behavior": behavior,
+                "downloadPath": str(target_dir),
+                "eventsEnabled": True,
+            },
+        )
+        return target_dir
+
+    def _sync_downloads_to_reporter(self) -> None:
+        """Attach current download metadata to the active ExecutionReporter if available."""
+        if not self.reporter:
+            return
+        record = getattr(self.reporter, "record", None)
+        if record is not None and hasattr(record, "model_extra") and isinstance(record.model_extra, dict):
+            record.model_extra["downloads"] = [d.model_dump() for d in self._downloads.values()]
+
+    def _deduplicate_filename(self, suggested_name: str, current_guid: str) -> str:
+        """Ensure a safe filename without path traversal or duplicate collisions."""
+        safe_name = Path(suggested_name or "download.bin").name or "download.bin"
+        existing_names = {
+            d.final_filename or d.suggested_filename
+            for g, d in self._downloads.items()
+            if g != current_guid
+        }
+        if safe_name not in existing_names:
+            return safe_name
+
+        stem = Path(safe_name).stem
+        suffix = Path(safe_name).suffix
+        idx = 1
+        while f"{stem} ({idx}){suffix}" in existing_names:
+            idx += 1
+        return f"{stem} ({idx}){suffix}"
+
+    def _on_download_will_begin(self, _method: str, params: Dict[str, Any]) -> None:
+        """Handle CDP Page.downloadWillBegin event."""
+        guid = str(params.get("guid") or "")
+        if not guid:
+            return
+        url = str(params.get("url") or "")
+        raw_name = str(params.get("suggestedFilename") or "download.bin")
+        safe_name = Path(raw_name).name or "download.bin"
+        deduped = self._deduplicate_filename(safe_name, guid)
+        self._downloads[guid] = DownloadRecord(
+            guid=guid,
+            url=url,
+            suggested_filename=safe_name,
+            final_filename=deduped,
+            status="in_progress",
+        )
+        self._sync_downloads_to_reporter()
+
+    def _on_download_progress(self, _method: str, params: Dict[str, Any]) -> None:
+        """Handle CDP Page.downloadProgress event."""
+        guid = str(params.get("guid") or "")
+        if not guid:
+            return
+        rec = self._downloads.get(guid)
+        if rec is None:
+            rec = DownloadRecord(guid=guid, suggested_filename="download.bin", final_filename="download.bin")
+            self._downloads[guid] = rec
+
+        state = str(params.get("state") or "inProgress")
+        rec.total_bytes = int(params.get("totalBytes") or rec.total_bytes or 0)
+        rec.received_bytes = int(params.get("receivedBytes") or rec.received_bytes or 0)
+
+        if state == "completed":
+            rec.status = "completed"
+            dl_dir = self._download_dir or self.paths.get_run_downloads_dir(self.run_id, create=False)
+            raw_path = params.get("filePath")
+            if raw_path:
+                candidate = Path(str(raw_path)).resolve()
+                try:
+                    candidate.relative_to(dl_dir.resolve())
+                    rec.file_path = str(candidate)
+                    rec.final_filename = candidate.name
+                except ValueError:
+                    rec.file_path = str(dl_dir / (rec.final_filename or rec.suggested_filename))
+            else:
+                rec.file_path = str(dl_dir / (rec.final_filename or rec.suggested_filename))
+        elif state == "canceled":
+            rec.status = "canceled"
+            rec.error_message = "Download was canceled."
+        elif state == "interrupted":
+            rec.status = "failed"
+            rec.error_message = str(params.get("errorMessage") or "Download was interrupted.")
+        else:
+            rec.status = "in_progress"
+
+        self._sync_downloads_to_reporter()
+
+    def list_downloads(self) -> List[DownloadRecord]:
+        """Return all observed downloads in the current browser session."""
+        return list(self._downloads.values())
+
+    def wait_for_download(self, timeout: float = 15.0, guid: Optional[str] = None) -> Optional[DownloadRecord]:
+        """Wait for a download to reach a terminal state (completed, canceled, or failed)."""
+        deadline = time.monotonic() + max(0.1, timeout)
+        while time.monotonic() < deadline:
+            candidates = (
+                [self._downloads[guid]] if guid and guid in self._downloads else list(self._downloads.values())
+            )
+            for rec in candidates:
+                if rec.status in ("completed", "canceled", "failed"):
+                    return rec
+            time.sleep(0.1)
+        if guid and guid in self._downloads:
+            return self._downloads[guid]
+        return list(self._downloads.values())[-1] if self._downloads else None
 
     def _get_page_state(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Observe current URL, title, readyState, and lightweight DOM signature."""
@@ -809,10 +1220,15 @@ class BrowserEngine:
         script = f"""(() => {{
             {_JS_ELEMENT_SERIALIZER}
             const candidates = Array.from(document.querySelectorAll(
+                'nav a, nav button, [role="navigation"] a, [role="navigation"] button, ' +
+                '[role="menuitem"], [role="tab"], [data-href], [data-to], [to], ' +
                 'a, button, input, select, textarea, [role], [onclick], h1, h2, h3, label'
             ));
+            const seen = new Set();
             const elements = [];
             for (const el of candidates) {{
+                if (seen.has(el)) continue;
+                seen.add(el);
                 const info = __qaInspectElement(el);
                 if (info && info.visible) {{
                     elements.push(info);
@@ -831,6 +1247,45 @@ class BrowserEngine:
         raw = self._evaluate(script)
         return DOMSnapshot.model_validate(raw)
 
+    def discover_navigation_items(self, base_url: Optional[str] = None) -> List[NavigationItem]:
+        """Dynamically discover visible navigation items using DOM semantics and attributes."""
+        snapshot = self.get_dom_snapshot(max_elements=120)
+        base_host = (urlparse(base_url or snapshot.url).hostname or "").lower()
+        items: List[NavigationItem] = []
+        seen_keys: set[tuple[str, str]] = set()
+
+        for el in snapshot.elements:
+            if not el.is_navigation or not el.visible or not el.enabled:
+                continue
+            label = (el.accessible_name or el.text or el.attributes.get("aria-label") or el.attributes.get("title") or "").strip()
+            if not label and not el.nav_destination:
+                continue
+            dest = el.nav_destination
+            is_ext = False
+            if dest:
+                parsed_dest = urlparse(dest)
+                dest_host = (parsed_dest.hostname or "").lower()
+                if parsed_dest.scheme in ("http", "https") and base_host and dest_host and dest_host != base_host:
+                    is_ext = True
+            key = (label.lower(), dest or el.selector or "")
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            items.append(
+                NavigationItem(
+                    label=label or (dest or ""),
+                    role=el.role,
+                    tag=el.tag,
+                    selector=el.selector,
+                    destination=dest,
+                    in_nav_container=True,
+                    is_external=is_ext,
+                    visible=el.visible,
+                    enabled=el.enabled,
+                )
+            )
+        return items
+
     def find_elements(
         self,
         selector: Optional[str] = None,
@@ -838,6 +1293,7 @@ class BrowserEngine:
         role: Optional[str] = None,
         attributes: Optional[Dict[str, str]] = None,
         include_hidden: bool = True,
+        frame_id: Optional[str] = None,
     ) -> List[ElementInfo]:
         """Locate DOM elements matching CSS selector, visible text, role, and/or attributes."""
         criteria_json = json.dumps({
@@ -874,9 +1330,17 @@ class BrowserEngine:
                 if (criteria.text) {{
                     const needle = criteria.text.toLowerCase();
                     const hay = (info.text || '').toLowerCase();
+                    const accName = (info.accessible_name || '').toLowerCase();
+                    const titleAttr = (info.attributes.title || '').toLowerCase();
                     const placeholder = (info.attributes.placeholder || '').toLowerCase();
                     const ariaLabel = (info.attributes['aria-label'] || '').toLowerCase();
-                    if (!hay.includes(needle) && !placeholder.includes(needle) && !ariaLabel.includes(needle)) {{
+                    if (
+                        !hay.includes(needle) &&
+                        !accName.includes(needle) &&
+                        !titleAttr.includes(needle) &&
+                        !placeholder.includes(needle) &&
+                        !ariaLabel.includes(needle)
+                    ) {{
                         continue;
                     }}
                 }}
@@ -905,11 +1369,16 @@ class BrowserEngine:
             const results = finalNodes.slice(0, 50).map(item => item.info);
             return {{ elements: results }};
         }})()"""
-        raw = self._evaluate(script)
+        raw = self._evaluate_in_frame(script, frame_id=frame_id)
         if isinstance(raw, dict) and "error" in raw:
             raise BrowserError(raw["error"])
         raw_elements = raw.get("elements", []) if isinstance(raw, dict) else []
-        return [ElementInfo.model_validate(item) for item in raw_elements]
+        elements = []
+        for item in raw_elements:
+            if isinstance(item, dict) and frame_id:
+                item["frame_id"] = frame_id
+            elements.append(ElementInfo.model_validate(item))
+        return elements
 
     def _resolve_single_element(
         self,
@@ -918,6 +1387,7 @@ class BrowserEngine:
         text: Optional[str] = None,
         role: Optional[str] = None,
         attributes: Optional[Dict[str, str]] = None,
+        frame_id: Optional[str] = None,
     ) -> Tuple[Optional[ElementInfo], Optional[ActionResult]]:
         """Resolve a target element safely, rejecting missing or ambiguous targets."""
         if not any([selector, text, role, attributes]):
@@ -936,6 +1406,7 @@ class BrowserEngine:
                 role=role,
                 attributes=attributes,
                 include_hidden=True,
+                frame_id=frame_id,
             )
         except BrowserError as exc:
             return None, ActionResult(
@@ -988,8 +1459,10 @@ class BrowserEngine:
             el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
             return __qaInspectElement(el);
         }})()"""
-        raw = self._evaluate(script)
+        raw = self._evaluate_in_frame(script, frame_id=element.frame_id)
         if isinstance(raw, dict):
+            if element.frame_id:
+                raw["frame_id"] = element.frame_id
             return ElementInfo.model_validate(raw)
         return element
 
@@ -999,13 +1472,16 @@ class BrowserEngine:
         text: Optional[str] = None,
         role: Optional[str] = None,
         attributes: Optional[Dict[str, str]] = None,
+        frame_id: Optional[str] = None,
     ) -> ActionResult:
         """Click a visible, enabled element and verify observable browser state changes."""
         target_desc = text or selector or role or "element"
         return self._run_reported_action(
             "click",
             target_desc,
-            lambda: self._click_impl(selector=selector, text=text, role=role, attributes=attributes),
+            lambda: self._click_impl(
+                selector=selector, text=text, role=role, attributes=attributes, frame_id=frame_id
+            ),
             capture_before_after=True,
         )
 
@@ -1015,9 +1491,15 @@ class BrowserEngine:
         text: Optional[str] = None,
         role: Optional[str] = None,
         attributes: Optional[Dict[str, str]] = None,
+        frame_id: Optional[str] = None,
     ) -> ActionResult:
         target, err_res = self._resolve_single_element(
-            "click", selector=selector, text=text, role=role, attributes=attributes
+            "click",
+            selector=selector,
+            text=text,
+            role=role,
+            attributes=attributes,
+            frame_id=frame_id,
         )
         if err_res or not target:
             return err_res  # type: ignore[return-value]
@@ -1054,8 +1536,18 @@ class BrowserEngine:
             )
 
         before_state = self._get_page_state()
-        cx = target.bounding_box.center_x
-        cy = target.bounding_box.center_y
+        before_frame_sig = None
+        if target.frame_id:
+            try:
+                before_frame_sig = self._evaluate_in_frame(
+                    "document.documentElement ? document.documentElement.innerHTML.length + ':' + (document.activeElement ? document.activeElement.tagName : '') : ''",
+                    frame_id=target.frame_id,
+                )
+            except Exception:
+                before_frame_sig = None
+        off_x, off_y = self._get_frame_viewport_offset(target.frame_id)
+        cx = target.bounding_box.center_x + off_x
+        cy = target.bounding_box.center_y + off_y
         client = self._ensure_client()
 
         try:
@@ -1093,11 +1585,43 @@ class BrowserEngine:
         )
         focus_changed = after_state.get("activeTag") != before_state.get("activeTag")
 
-        if url_changed or dom_changed or focus_changed:
+        # Wait briefly for async page loads or delayed SPA route transitions if not yet settled
+        if (url_changed and after_state.get("readyState") == "loading") or (
+            not url_changed and not dom_changed and not focus_changed and not target.frame_id
+        ):
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                time.sleep(0.15)
+                polled = self._try_get_page_state(timeout=1.5)
+                if not polled:
+                    break
+                after_state = polled
+                url_changed = after_state.get("url") != before_state.get("url")
+                dom_changed = (
+                    after_state.get("htmlLength") != before_state.get("htmlLength")
+                    or after_state.get("domHash") != before_state.get("domHash")
+                )
+                focus_changed = after_state.get("activeTag") != before_state.get("activeTag")
+                if url_changed and after_state.get("readyState") in ("complete", "interactive"):
+                    break
+                if dom_changed:
+                    break
+        frame_changed = False
+        if target.frame_id and before_frame_sig is not None:
+            try:
+                after_frame_sig = self._evaluate_in_frame(
+                    "document.documentElement ? document.documentElement.innerHTML.length + ':' + (document.activeElement ? document.activeElement.tagName : '') : ''",
+                    frame_id=target.frame_id,
+                )
+                frame_changed = after_frame_sig != before_frame_sig
+            except Exception:
+                frame_changed = False
+
+        if url_changed or dom_changed or focus_changed or frame_changed:
             reasons = []
             if url_changed:
                 reasons.append(f"URL changed to {after_state.get('url')}")
-            if dom_changed:
+            if dom_changed or frame_changed:
                 reasons.append("DOM updated")
             if focus_changed:
                 reasons.append(f"active element changed to <{after_state.get('activeTag')}>")
@@ -1133,6 +1657,7 @@ class BrowserEngine:
         role: Optional[str] = None,
         attributes: Optional[Dict[str, str]] = None,
         clear_first: bool = True,
+        frame_id: Optional[str] = None,
     ) -> ActionResult:
         """Focus an editable element, enter text via CDP, and verify the element value."""
         elem_desc = selector or text or role or "input"
@@ -1147,6 +1672,7 @@ class BrowserEngine:
                 role=role,
                 attributes=attributes,
                 clear_first=clear_first,
+                frame_id=frame_id,
             ),
             capture_before_after=True,
         )
@@ -1159,9 +1685,15 @@ class BrowserEngine:
         role: Optional[str] = None,
         attributes: Optional[Dict[str, str]] = None,
         clear_first: bool = True,
+        frame_id: Optional[str] = None,
     ) -> ActionResult:
         target, err_res = self._resolve_single_element(
-            "type", selector=selector, text=text, role=role, attributes=attributes
+            "type",
+            selector=selector,
+            text=text,
+            role=role,
+            attributes=attributes,
+            frame_id=frame_id,
         )
         if err_res or not target:
             return err_res  # type: ignore[return-value]
@@ -1199,8 +1731,9 @@ class BrowserEngine:
 
         before_state = self._get_page_state()
         client = self._ensure_client()
-        cx = target.bounding_box.center_x
-        cy = target.bounding_box.center_y
+        off_x, off_y = self._get_frame_viewport_offset(target.frame_id)
+        cx = target.bounding_box.center_x + off_x
+        cy = target.bounding_box.center_y + off_y
 
         try:
             # Click to focus
@@ -1215,7 +1748,7 @@ class BrowserEngine:
 
             if clear_first and target.selector:
                 sel_json = json.dumps(target.selector)
-                self._evaluate(
+                self._evaluate_in_frame(
                     f"""(() => {{
                         const el = document.querySelector({sel_json});
                         if (el) {{
@@ -1223,7 +1756,8 @@ class BrowserEngine:
                             if ('value' in el) el.value = '';
                             else if (el.isContentEditable) el.innerText = '';
                         }}
-                    }})()"""
+                    }})()""",
+                    frame_id=target.frame_id,
                 )
 
             if input_text:
@@ -1245,12 +1779,13 @@ class BrowserEngine:
         observed_val = None
         if target.selector:
             sel_json = json.dumps(target.selector)
-            observed_val = self._evaluate(
+            observed_val = self._evaluate_in_frame(
                 f"""(() => {{
                     const el = document.querySelector({sel_json});
                     if (!el) return null;
                     return ('value' in el) ? el.value : (el.innerText || '');
-                }})()"""
+                }})()""",
+                frame_id=target.frame_id,
             )
 
         after_state = self._get_page_state()

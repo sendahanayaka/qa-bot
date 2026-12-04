@@ -1,8 +1,10 @@
 """Bounded Observe -> Plan -> Act -> Verify agent orchestrator for Task-Guided Testing."""
 
+from datetime import datetime, timezone
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse, urlunparse
 
 from qa_bot.ai.exceptions import (
     AICancelledError,
@@ -27,6 +29,38 @@ from qa_bot.reporting.sanitizer import redact_typed_input, sanitize_text
 from qa_bot.reporting.service import RunReporter
 
 ApprovalCallback = Callable[[ProposedAction, str], bool]
+
+
+def _normalize_nav_url(raw_url: str) -> str:
+    """Normalize a URL for duplicate-destination tracking while preserving SPA hash routes."""
+    try:
+        parsed = urlparse(raw_url.strip())
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc.lower()
+        path = parsed.path.rstrip("/") or "/"
+        frag = parsed.fragment if parsed.fragment.startswith("/") or parsed.fragment.startswith("!") else ""
+        return urlunparse((scheme, netloc, path, "", parsed.query, frag))
+    except Exception:
+        return raw_url.strip()
+
+
+def _match_nav_element(proposed: ProposedAction, elements: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Find the matching element metadata from the current observation."""
+    tgt = proposed.target
+    if not tgt:
+        return None
+    for el in elements:
+        if tgt.selector and el.get("selector") == tgt.selector:
+            return el
+    if tgt.text:
+        needle = tgt.text.strip().lower()
+        for el in elements:
+            txt = str(el.get("text") or "").strip().lower()
+            acc = str(el.get("accessible_name") or "").strip().lower()
+            if needle == txt or needle == acc or (needle and (needle in txt or needle in acc)):
+                if not tgt.role or str(el.get("role") or "").lower() == tgt.role.lower():
+                    return el
+    return None
 
 
 class TaskGuidedAgent:
@@ -171,10 +205,20 @@ class TaskGuidedAgent:
         last_step_failed = False
         repeated_failed_counts: Dict[tuple[str, str], int] = {}
         history: List[Dict[str, Any]] = []
+        norm_init = _normalize_nav_url(url)
+        visited_urls: List[str] = [norm_init] if norm_init else []
+        visited_nav_keys: set[str] = set(visited_urls)
+        navigation_attempts: List[Dict[str, Any]] = []
+        approvals_log: List[Dict[str, Any]] = []
+        duplicate_nav_skips = 0
         started_monotonic = time.monotonic()
 
         try:
-            self.engine.start(initial_url=url)
+            if getattr(self.engine, "is_connected", False):
+                if url and url != "about:blank":
+                    self.engine.navigate(url)
+            else:
+                self.engine.start(initial_url=url)
             # Initial navigation counts as verified if it succeeded
             if self.reporter.record.steps and self.reporter.record.steps[-1].verification_status == VerificationStatus.VERIFIED:
                 verified_count += 1
@@ -189,9 +233,41 @@ class TaskGuidedAgent:
                     final_status = RunStatus.TIMED_OUT
                     break
 
-                # 1. OBSERVE
-                snapshot = self.engine.get_dom_snapshot(max_elements=60)
+                # 1. OBSERVE (always refresh DOM snapshot; allow brief SPA hydration on step 1 if empty)
+                snapshot = self.engine.get_dom_snapshot(max_elements=80)
+                if step_idx == 1 and not snapshot.elements:
+                    time.sleep(0.4)
+                    snapshot = self.engine.get_dom_snapshot(max_elements=80)
                 obs = sanitize_observation(snapshot)
+                obs.visited_urls = list(visited_urls)
+                nav_summary: List[Dict[str, Any]] = []
+                for el in obs.elements:
+                    if not el.get("is_navigation"):
+                        continue
+                    dest = el.get("nav_destination")
+                    norm_dest = _normalize_nav_url(dest) if isinstance(dest, str) and dest else None
+                    is_ext = False
+                    if isinstance(dest, str) and dest.startswith(("http://", "https://")):
+                        try:
+                            validate_safe_url(
+                                dest,
+                                initial_url=url,
+                                allowed_domains=self.safety.allowed_domains,
+                                allow_local=self.allow_local,
+                            )
+                        except SafetyPolicyError:
+                            is_ext = True
+                    nav_summary.append(
+                        {
+                            "label": el.get("accessible_name") or el.get("text") or el.get("selector"),
+                            "role": el.get("role"),
+                            "selector": el.get("selector"),
+                            "destination": dest,
+                            "visited": bool(norm_dest and norm_dest in visited_nav_keys),
+                            "external": is_ext,
+                        }
+                    )
+                obs.navigation_summary = nav_summary
                 if detect_prompt_injection(obs):
                     self.reporter.record_warning(
                         "Potential prompt-injection pattern detected in untrusted page content; safety policy enforced."
@@ -271,15 +347,113 @@ class TaskGuidedAgent:
 
                 # 5. GUARDRAILS: Consequential action approval gate
                 consequential, cons_reason = is_consequential_action(proposed)
+                current_approval_entry: Optional[Dict[str, Any]] = None
                 if consequential and self.safety.require_approval:
+                    req_ts = datetime.now(timezone.utc).isoformat()
+                    self.reporter.emit_event(
+                        EventType.APPROVAL_REQUESTED,
+                        f"Approval requested for '{proposed.action.value}' on '{sanitize_text(target_desc)}': {sanitize_text(cons_reason)}",
+                        payload={"action": proposed.action.value, "target": sanitize_text(target_desc), "reason": sanitize_text(cons_reason)},
+                        terminal_tag="APPROVAL",
+                    )
                     approved = False
                     if self.approval_callback is not None:
                         approved = bool(self.approval_callback(proposed, cons_reason))
+                    dec_ts = datetime.now(timezone.utc).isoformat()
+                    self.reporter.emit_event(
+                        EventType.APPROVAL_RESOLVED,
+                        f"Approval {'granted' if approved else 'denied'} for '{proposed.action.value}' on '{sanitize_text(target_desc)}'.",
+                        payload={"action": proposed.action.value, "target": sanitize_text(target_desc), "approved": approved},
+                        terminal_tag="APPROVAL",
+                    )
+                    current_approval_entry = {
+                        "step_index": step_idx,
+                        "action": proposed.action.value,
+                        "target": sanitize_text(target_desc),
+                        "reason": sanitize_text(cons_reason),
+                        "approved": approved,
+                        "requested_at": req_ts,
+                        "decided_at": dec_ts,
+                        "executed": False,
+                    }
+                    approvals_log.append(current_approval_entry)
                     if not approved:
                         error_summary = f"Consequential action '{proposed.action.value}' refused ({cons_reason})."
                         self._record_policy_refusal(proposed.action.value, target_desc, error_summary, obs.url)
                         final_status = RunStatus.FAILED
                         break
+
+                # 5b. GUARDRAILS: Prevent cross-domain or duplicate-destination navigation loops on CLICK
+                if proposed.action == AllowedActionType.CLICK and proposed.target:
+                    matched_el = _match_nav_element(proposed, obs.elements)
+                    if matched_el and matched_el.get("nav_destination"):
+                        dest_url = str(matched_el["nav_destination"])
+                        if dest_url.startswith(("http://", "https://")):
+                            try:
+                                validate_safe_url(
+                                    dest_url,
+                                    initial_url=url,
+                                    allowed_domains=self.safety.allowed_domains,
+                                    allow_local=self.allow_local,
+                                )
+                            except SafetyPolicyError as exc:
+                                warn_msg = f"Blocked cross-domain click destination '{dest_url}': {exc}"
+                                self.reporter.record_warning(warn_msg)
+                                navigation_attempts.append(
+                                    {
+                                        "step": step_idx,
+                                        "action": "click",
+                                        "target": sanitize_text(target_desc),
+                                        "destination": sanitize_text(dest_url),
+                                        "verification_status": "blocked_cross_domain",
+                                        "notes": warn_msg,
+                                    }
+                                )
+                                history.append(
+                                    {
+                                        "step": step_idx,
+                                        "action": "click",
+                                        "target": sanitize_text(target_desc),
+                                        "verification": "blocked_cross_domain",
+                                        "notes": warn_msg,
+                                    }
+                                )
+                                duplicate_nav_skips += 1
+                                if duplicate_nav_skips >= 3:
+                                    error_summary = warn_msg
+                                    final_status = RunStatus.FAILED
+                                    break
+                                continue
+
+                        norm_dest = _normalize_nav_url(dest_url)
+                        if matched_el.get("is_navigation") and norm_dest in visited_nav_keys:
+                            skip_msg = f"Skipped duplicate navigation to already-visited destination '{dest_url}'."
+                            self.reporter.record_warning(skip_msg)
+                            navigation_attempts.append(
+                                {
+                                    "step": step_idx,
+                                    "action": "click",
+                                    "target": sanitize_text(target_desc),
+                                    "destination": sanitize_text(dest_url),
+                                    "verification_status": "skipped_duplicate",
+                                    "notes": skip_msg,
+                                }
+                            )
+                            history.append(
+                                {
+                                    "step": step_idx,
+                                    "action": "click",
+                                    "target": sanitize_text(target_desc),
+                                    "verification": "skipped_duplicate",
+                                    "notes": skip_msg,
+                                }
+                            )
+                            duplicate_nav_skips += 1
+                            if duplicate_nav_skips >= 3:
+                                error_summary = "Stopped after repeated attempts to revisit already-visited navigation destinations."
+                                final_status = RunStatus.FAILED
+                                break
+                            continue
 
                 # 6. ACT & VERIFY (with bounded retry + fresh observation/semantic fallback ONLY for non-consequential actions)
                 fail_sig = (proposed.action.value, target_desc)
@@ -323,6 +497,8 @@ class TaskGuidedAgent:
 
                 steps_executed += 1
                 assert res is not None
+                if current_approval_entry is not None:
+                    current_approval_entry["executed"] = bool(res.executed)
                 if res.verification_status == VerificationStatus.VERIFIED:
                     verified_count += 1
                     agent_verified_steps += 1
@@ -334,7 +510,7 @@ class TaskGuidedAgent:
                 else:
                     last_step_failed = False
 
-                # 7. POST-ACTION REDIRECT CHECK
+                # 7. POST-ACTION REDIRECT CHECK & VISITED DESTINATION TRACKING
                 current_url = res.after_url or obs.url
                 if current_url and current_url != "about:blank":
                     try:
@@ -349,6 +525,26 @@ class TaskGuidedAgent:
                         self._record_policy_refusal("redirect_check", current_url, error_summary, current_url)
                         final_status = RunStatus.FAILED
                         break
+
+                if res.after_url:
+                    norm_after = _normalize_nav_url(res.after_url)
+                    if norm_after and norm_after not in visited_nav_keys:
+                        visited_nav_keys.add(norm_after)
+                        visited_urls.append(norm_after)
+
+                if proposed.action in (AllowedActionType.CLICK, AllowedActionType.NAVIGATE):
+                    last_step = self.reporter.record.steps[-1] if self.reporter.record.steps else None
+                    navigation_attempts.append(
+                        {
+                            "step": step_idx,
+                            "action": proposed.action.value,
+                            "target": sanitize_text(target_desc),
+                            "after_url": sanitize_text(res.after_url) if res.after_url else None,
+                            "verification_status": res.verification_status.value,
+                            "notes": sanitize_text(res.verification_notes),
+                            "screenshot_references": list(last_step.screenshot_references) if last_step else [],
+                        }
+                    )
 
                 history.append(
                     {
@@ -374,6 +570,11 @@ class TaskGuidedAgent:
             final_status = RunStatus.FAILED
             error_summary = sanitize_text(str(exc))
         finally:
+            if hasattr(self.reporter.record, "model_extra") and isinstance(self.reporter.record.model_extra, dict):
+                self.reporter.record.model_extra["navigation_attempts"] = navigation_attempts
+                self.reporter.record.model_extra["visited_urls"] = visited_urls
+                if approvals_log:
+                    self.reporter.record.model_extra["approvals"] = approvals_log
             self.engine.close(keep_open=keep_open, run_status=final_status, error_summary=error_summary)
 
         return GuidedTestResult(

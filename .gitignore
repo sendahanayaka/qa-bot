@@ -6,8 +6,17 @@ __pycache__/
 # Distribution / packaging
 build/
 dist/
+**/build/
+**/dist/
 *.egg-info/
 .eggs/
+
+# Node / Frontend dependencies & caches
+node_modules/
+**/node_modules/
+.vite/
+**/.vite/
+*.tsbuildinfo
 
 # Virtual Environments
 .venv/

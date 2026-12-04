@@ -591,3 +591,97 @@ def test_real_browser_unrecoverable_session_failure_and_cleanup(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.browser_integration
+def test_real_browser_frames_downloads_and_visual_diff(tmp_path):
+    """Verify real-browser iframe inspection/interaction, download monitoring, and visual diff."""
+    from qa_bot.reporting.visual import compare_screenshots, save_baseline
+
+    browsers = detect_installed_browsers()
+    if not browsers:
+        pytest.skip("Neither Google Chrome nor Microsoft Edge is installed.")
+
+    site_dir = tmp_path / "site_frames_dl"
+    site_dir.mkdir(parents=True, exist_ok=True)
+    (site_dir / "sample.txt").write_text("QA Bot download payload\n", encoding="utf-8")
+    (site_dir / "frame.html").write_text(
+        """<!DOCTYPE html><html><body>
+        <input id="frame-input" type="text" placeholder="Frame input" />
+        <button id="frame-btn" type="button"
+          onclick="document.getElementById('frame-status').textContent = 'Applied: ' + document.getElementById('frame-input').value;">
+          Apply Frame
+        </button>
+        <div id="frame-status">waiting</div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    (site_dir / "parent.html").write_text(
+        """<!DOCTYPE html><html><body style="margin:20px;font-family:sans-serif;">
+        <h2>Parent Page</h2>
+        <iframe id="child-frame" name="child_frame" src="/frame.html" width="420" height="200"></iframe>
+        <div style="margin-top:16px;">
+          <a id="dl-link" href="/sample.txt" download="hello-qa.txt">Download Sample</a>
+        </div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    handler = partial(_QuietHandler, directory=str(site_dir))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        paths = AppPaths(base_dir=tmp_path / "qa_data", config_dir=tmp_path / "qa_cfg")
+        paths.ensure_directories()
+        reporter = RunReporter(paths=paths, emit_terminal=False)
+        cfg = BrowserConfig(channel=browsers[0].channel, headless=False, cdp_port=0, startup_timeout_seconds=20)
+        engine = BrowserEngine(paths=paths, config=cfg, run_id=reporter.run_id, reporter=reporter)
+
+        engine.start(initial_url=f"http://127.0.0.1:{port}/parent.html")
+        try:
+            frames = engine.list_frames()
+            child = next((f for f in frames if not f.is_main_frame and "frame.html" in f.url), None)
+            assert child is not None
+            assert child.is_cross_origin is False
+
+            snap = engine.inspect_frame(child.frame_id)
+            assert any(el.selector == "#frame-input" for el in snap.elements)
+
+            shot_before = engine.capture_screenshot(label="before_frame_edit")
+            type_res = engine.type_text("hello iframe", selector="#frame-input", frame_id=child.frame_id)
+            assert type_res.verification_status == VerificationStatus.VERIFIED
+
+            click_res = engine.click(selector="#frame-btn", frame_id=child.frame_id)
+            assert click_res.verification_status == VerificationStatus.VERIFIED
+
+            status_els = engine.find_elements(selector="#frame-status", frame_id=child.frame_id)
+            assert status_els and "Applied: hello iframe" in status_els[0].text
+
+            shot_after = engine.capture_screenshot(label="after_frame_edit")
+            baseline = save_baseline(Path(shot_before.data["file_path"]), paths.base_dir / "baselines" / "frame.png")
+            vdiff = compare_screenshots(
+                baseline,
+                Path(shot_after.data["file_path"]),
+                diff_output_path=paths.get_run_screenshots_dir(reporter.run_id) / "frame_diff.png",
+                threshold_percentage=100.0,
+            )
+            assert vdiff.diff_percentage > 0.0
+
+            # Trigger file download and verify it lands inside run's downloads dir
+            engine.click(selector="#dl-link")
+            dl = engine.wait_for_download(timeout=10.0)
+            assert dl is not None
+            assert dl.status == "completed"
+            assert dl.file_path is not None
+            assert Path(dl.file_path).parent == paths.get_run_downloads_dir(reporter.run_id).resolve()
+        finally:
+            engine.close(keep_open=False, run_status=RunStatus.COMPLETED)
+
+        html_text = paths.get_run_report_html_path(reporter.run_id).read_text(encoding="utf-8")
+        assert "Browser Downloads" in html_text
+    finally:
+        server.shutdown()
+        server.server_close()

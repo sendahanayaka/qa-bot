@@ -36,6 +36,10 @@ dependencies = [
 dev = [
     "pytest>=7.0.0",
 ]
+web = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.27.0",
+]
 
 [project.scripts]
 qa-bot = "qa_bot.cli.main:main"

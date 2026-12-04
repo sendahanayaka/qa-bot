@@ -91,6 +91,8 @@ class EventType(str, Enum):
     SCREENSHOT_CAPTURED = "screenshot_captured"
     WARNING_GENERATED = "warning_generated"
     RECOVERY_ATTEMPTED = "recovery_attempted"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_RESOLVED = "approval_resolved"
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
     RUN_INTERRUPTED = "run_interrupted"

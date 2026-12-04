@@ -183,6 +183,9 @@ def generate_html_report(record: RunRecord, run_dir: Path, output_path: Path) ->
     ver_counts = metrics.get("verifications", {})
 
     scan_sections_html = _render_scan_sections(record.scan_data) if record.scan_data else ""
+    downloads_section_html = _render_downloads_section(record)
+    visual_section_html = _render_visual_regression_section(record, run_dir, report_dir)
+    approvals_section_html = _render_approvals_section(record)
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -268,6 +271,9 @@ def generate_html_report(record: RunRecord, run_dir: Path, output_path: Path) ->
   </div>
 
   {scan_sections_html}
+  {downloads_section_html}
+  {visual_section_html}
+  {approvals_section_html}
 
   <div class="card">
     <h2>Ordered Step History</h2>
@@ -436,6 +442,134 @@ def _render_scan_sections(scan_data: Dict[str, Any]) -> str:
       <table>
         <thead><tr><th>Test ID</th><th>Title</th><th>Source</th><th>Safety</th><th>Status</th><th>Evidence / Notes</th></tr></thead>
         <tbody>{tests_body}</tbody>
+      </table>
+    </div>
+  </div>
+"""
+
+
+def _render_downloads_section(record: RunRecord) -> str:
+    """Render observed browser downloads when present in run metadata."""
+    extra = getattr(record, "model_extra", None) or {}
+    downloads = extra.get("downloads") or []
+    if not isinstance(downloads, list) or not downloads:
+        return ""
+
+    rows: List[str] = []
+    for item in downloads:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "unknown")
+        badge = _status_badge_class("completed" if status == "completed" else status)
+        fname = item.get("final_filename") or item.get("suggested_filename") or "-"
+        size_str = f"{item.get('received_bytes', 0)} / {item.get('total_bytes', 0)}"
+        rows.append(
+            "<tr>"
+            f"<td><code>{_esc(fname)}</code></td>"
+            f'<td class="url-cell">{_esc(item.get("url") or "-")}</td>'
+            f'<td><span class="badge {badge}">{_esc(status.upper())}</span></td>'
+            f"<td>{_esc(size_str)}</td>"
+            f"<td><code>{_esc(item.get('file_path') or item.get('error_message') or '-')}</code></td>"
+            "</tr>"
+        )
+    if not rows:
+        return ""
+
+    return f"""
+  <div class="card">
+    <h2>Browser Downloads ({_esc(len(rows))})</h2>
+    <div style="overflow-x: auto;">
+      <table>
+        <thead><tr><th>Filename</th><th>Source URL</th><th>Status</th><th>Bytes (Recv / Total)</th><th>Saved Path / Notes</th></tr></thead>
+        <tbody>{''.join(rows)}</tbody>
+      </table>
+    </div>
+  </div>
+"""
+
+
+def _render_visual_regression_section(record: RunRecord, run_dir: Path, report_dir: Path) -> str:
+    """Render pixel-level visual regression comparison results when present."""
+    extra = getattr(record, "model_extra", None) or {}
+    diffs = extra.get("visual_diffs") or []
+    if not isinstance(diffs, list) or not diffs:
+        return ""
+
+    rows: List[str] = []
+    for item in diffs:
+        if not isinstance(item, dict):
+            continue
+        passed = bool(item.get("passed"))
+        badge = "badge-ok" if passed else "badge-fail"
+        status_txt = "PASS" if passed else "FAIL"
+        b_href = _relative_screenshot_href(run_dir, report_dir, str(item.get("baseline_path") or ""))
+        c_href = _relative_screenshot_href(run_dir, report_dir, str(item.get("current_path") or ""))
+        d_raw = item.get("diff_path")
+        d_cell = (
+            f'<a href="{_esc(_relative_screenshot_href(run_dir, report_dir, str(d_raw)))}" target="_blank">Diff PNG</a>'
+            if d_raw
+            else "-"
+        )
+        rows.append(
+            "<tr>"
+            f'<td><span class="badge {badge}">{status_txt}</span></td>'
+            f"<td>{_esc(item.get('diff_percentage', 0.0))}% (max {_esc(item.get('threshold_percentage', 1.0))}%)</td>"
+            f'<td><a href="{_esc(b_href)}" target="_blank">Baseline</a></td>'
+            f'<td><a href="{_esc(c_href)}" target="_blank">Current</a></td>'
+            f"<td>{d_cell}</td>"
+            f"<td>{_esc(item.get('notes') or '-')}</td>"
+            "</tr>"
+        )
+    if not rows:
+        return ""
+
+    return f"""
+  <div class="card">
+    <h2>Visual Regression Diffs (Pixel Appearance Only)</h2>
+    <div style="overflow-x: auto;">
+      <table>
+        <thead><tr><th>Result</th><th>Pixel Diff</th><th>Baseline</th><th>Current</th><th>Diff Image</th><th>Notes</th></tr></thead>
+        <tbody>{''.join(rows)}</tbody>
+      </table>
+    </div>
+  </div>
+"""
+
+
+def _render_approvals_section(record: RunRecord) -> str:
+    """Render consequential action approval requests and decisions."""
+    extra = getattr(record, "model_extra", None) or {}
+    approvals = extra.get("approvals") or []
+    if not isinstance(approvals, list) or not approvals:
+        return ""
+
+    rows: List[str] = []
+    for item in approvals:
+        if not isinstance(item, dict):
+            continue
+        approved = bool(item.get("approved"))
+        badge = "badge-ok" if approved else "badge-fail"
+        decision = "APPROVED" if approved else ("TIMED OUT" if item.get("timed_out") else "DENIED")
+        rows.append(
+            "<tr>"
+            f"<td><strong>{_esc(item.get('action') or '-')}</strong></td>"
+            f"<td><code>{_esc(item.get('target') or '-')}</code></td>"
+            f"<td>{_esc(item.get('reason') or '-')}</td>"
+            f'<td><span class="badge {badge}">{decision}</span></td>'
+            f"<td>{_esc(item.get('decided_at') or '-')}</td>"
+            f"<td>{'Yes' if item.get('executed') else 'No'}</td>"
+            "</tr>"
+        )
+    if not rows:
+        return ""
+
+    return f"""
+  <div class="card">
+    <h2>Approval Decisions ({_esc(len(rows))})</h2>
+    <div style="overflow-x: auto;">
+      <table>
+        <thead><tr><th>Action</th><th>Target</th><th>Reason</th><th>Decision</th><th>Decided At</th><th>Executed</th></tr></thead>
+        <tbody>{''.join(rows)}</tbody>
       </table>
     </div>
   </div>

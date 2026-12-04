@@ -266,7 +266,10 @@ class DesktopTaskAgent:
         time_budget = float(timeout_seconds or self.safety.timeout_seconds)
         started = time.monotonic()
 
-        self.reporter.start_run(initial_url=window_title or (f"hwnd:{window_handle}" if window_handle else "desktop"))
+        if not self.reporter.record.events:
+            self.reporter.start_run(
+                initial_url=window_title or (f"hwnd:{window_handle}" if window_handle else "desktop")
+            )
         final_status = RunStatus.FAILED
         goal_achieved = False
         summary_msg = ""

@@ -54,6 +54,9 @@ class TaskRequest(BaseModel):
     allowed_domains: List[str] = Field(default_factory=list)
     allow_local: bool = False
     headless: Optional[bool] = None
+    browser_channel: Optional[str] = None
+    desktop_backend: Optional[str] = None
+    ocr_enabled: Optional[bool] = None
     approve_consequential: bool = False
 
 
@@ -67,6 +70,9 @@ class WorkflowReplayRequest(BaseModel):
     allowed_domains: List[str] = Field(default_factory=list)
     allow_local: bool = False
     headless: Optional[bool] = None
+    browser_channel: Optional[str] = None
+    desktop_backend: Optional[str] = None
+    ocr_enabled: Optional[bool] = None
     approve_consequential: bool = False
     timeout_seconds: Optional[int] = Field(default=None, ge=5, le=600)
 

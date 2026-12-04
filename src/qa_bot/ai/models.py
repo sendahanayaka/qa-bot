@@ -116,6 +116,8 @@ class PageObservation(BaseModel):
     ready_state: str = ""
     text_preview: str = ""
     elements: List[Dict[str, Any]] = Field(default_factory=list)
+    visited_urls: List[str] = Field(default_factory=list)
+    navigation_summary: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class GuidedTestResult(BaseModel):
