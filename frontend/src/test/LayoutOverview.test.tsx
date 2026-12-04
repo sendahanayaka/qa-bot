@@ -39,7 +39,7 @@ describe('Dashboard Layout & Overview UI', () => {
     )
   })
 
-  it('renders all 10 sidebar navigation items and overview metrics', async () => {
+  it('renders all sidebar navigation items and overview metrics', async () => {
     render(<App />)
 
     for (const item of NAV_ITEMS) {

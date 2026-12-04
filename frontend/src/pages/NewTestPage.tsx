@@ -5,10 +5,10 @@ import type { EnvironmentResponse, PageId } from '../types/qa'
 
 interface NewTestPageProps {
   onStarted: (runId: string) => void
-  onNavigate: (page: PageId) => void
+  onNavigate?: (page: PageId) => void
 }
 
-export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted, onNavigate }) => {
+export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted }) => {
   const [testingType, setTestingType] = useState<'browser' | 'desktop'>('browser')
   const [browserMode, setBrowserMode] = useState<'guided' | 'scan'>('guided')
 
@@ -131,22 +131,13 @@ export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted, onNavigate 
   }
 
   return (
-    <div className="max-w-3xl space-y-6">
+    <div className="max-w-3xl mx-auto space-y-6">
       <div className="rounded-xl bg-white border border-slate-200 p-6 shadow-xs">
-        <div className="flex items-center justify-between mb-5">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">New Test</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Choose Browser or Windows Desktop automation to configure and launch a run.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('workflows')}
-            className="text-xs font-medium text-indigo-600 hover:underline"
-          >
-            Replay Workflow →
-          </button>
+        <div className="mb-5">
+          <h2 className="text-base font-semibold text-slate-900">New Test</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Choose Browser or Windows Desktop automation to configure and launch a run.
+          </p>
         </div>
 
         <form onSubmit={validateAndSubmit} noValidate className="space-y-5">

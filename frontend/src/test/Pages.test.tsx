@@ -4,7 +4,6 @@ import { NewTestPage } from '../pages/NewTestPage'
 import { ReportsPage } from '../pages/ReportsPage'
 import { ScreenshotsPage } from '../pages/ScreenshotsPage'
 import { SettingsPage } from '../pages/SettingsPage'
-import { WorkflowsPage } from '../pages/WorkflowsPage'
 
 describe('Dashboard Feature Pages', () => {
   beforeEach(() => {
@@ -163,46 +162,10 @@ describe('Dashboard Feature Pages', () => {
     })
   })
 
-  it('WorkflowsPage validates workflows and SettingsPage masks API key', async () => {
+  it('SettingsPage masks API key and hides bearer token card', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation((url: string) => {
-        if (url === '/api/workflows') {
-          return Promise.resolve({
-            ok: true,
-            json: async () => ({
-              items: [
-                {
-                  workflow_id: 'wf_1',
-                  name: 'Login Flow',
-                  description: 'Test login',
-                  version: 1,
-                  target_mode: 'browser',
-                  step_count: 1,
-                  parameters: {},
-                },
-              ],
-            }),
-          })
-        }
-        if (url === '/api/workflows/wf_1') {
-          return Promise.resolve({
-            ok: true,
-            json: async () => ({
-              workflow_id: 'wf_1',
-              name: 'Login Flow',
-              description: 'Test login',
-              version: 1,
-              target_mode: 'browser',
-              step_count: 1,
-              parameters: {},
-              steps: [{ step_index: 1, engine: 'cdp_browser', action: 'navigate', url: 'https://example.com' }],
-            }),
-          })
-        }
-        if (url === '/api/workflows/wf_1/validate') {
-          return Promise.resolve({ ok: true, json: async () => ({ valid: true, errors: [] }) })
-        }
         if (url === '/api/settings') {
           return Promise.resolve({
             ok: true,
@@ -225,18 +188,10 @@ describe('Dashboard Feature Pages', () => {
       }),
     )
 
-    render(<WorkflowsPage onReplayed={vi.fn()} />)
-    await waitFor(() => {
-      expect(screen.getByText('Login Flow')).toBeInTheDocument()
-    })
-    fireEvent.click(screen.getByRole('button', { name: /Validate/i }))
-    await waitFor(() => {
-      expect(screen.getByText(/Workflow & parameters are valid/i)).toBeInTheDocument()
-    })
-
     render(<SettingsPage />)
     await waitFor(() => {
       expect(screen.getByText(/Configured \(\*\*\*7890\)/)).toBeInTheDocument()
     })
+    expect(screen.queryByText(/Dashboard API Bearer Token/i)).not.toBeInTheDocument()
   })
 })

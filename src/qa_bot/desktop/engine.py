@@ -663,18 +663,25 @@ class WindowsDesktopEngine(DesktopEngineInterface):
         role: Optional[str] = None,
         window_title: Optional[str] = None,
         window_handle: Optional[int] = None,
+        max_depth: int = 10,
+        max_visited: int = 2500,
     ) -> Tuple[Any, DesktopControl, WindowInfo]:
         win, win_info = self._resolve_window_wrapper(title=window_title, handle=window_handle)
         matches: List[Tuple[Any, DesktopControl]] = []
+        visited = 0
 
         def _walk(node: Any, depth: int) -> None:
-            if depth > 6 or len(matches) >= 10:
+            nonlocal visited
+            if depth > max_depth or len(matches) >= 10 or visited >= max_visited:
                 return
             try:
                 children = node.children()
             except Exception:
                 return
             for child in children:
+                if visited >= max_visited or len(matches) >= 10:
+                    break
+                visited += 1
                 ctrl_model = self._wrapper_to_control(child, depth=depth)
                 if ctrl_model.matches(
                     name=name,
@@ -683,7 +690,8 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                     role=role,
                 ):
                     matches.append((child, ctrl_model))
-                _walk(child, depth + 1)
+                if depth < max_depth:
+                    _walk(child, depth + 1)
 
         _walk(win, 1)
         if not matches:
@@ -717,7 +725,7 @@ class WindowsDesktopEngine(DesktopEngineInterface):
         window_title: Optional[str] = None,
         window_handle: Optional[int] = None,
     ) -> List[DesktopControl]:
-        snapshot = self.inspect_window(title=window_title, handle=window_handle, max_depth=5, max_controls=200)
+        snapshot = self.inspect_window(title=window_title, handle=window_handle, max_depth=8, max_controls=200)
         return [
             c for c in snapshot.controls
             if c.matches(name=name, automation_id=automation_id, control_type=control_type, role=role)

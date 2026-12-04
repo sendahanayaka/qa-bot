@@ -1,11 +1,10 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, KeyRound, Save } from 'lucide-react'
-import { api, setApiToken } from '../api/client'
+import { CheckCircle2, Save } from 'lucide-react'
+import { api } from '../api/client'
 import type { SettingsResponse } from '../types/qa'
 
 export const SettingsPage: React.FC = () => {
   const [settings, setSettings] = useState<SettingsResponse | null>(null)
-  const [tokenInput, setTokenInput] = useState('')
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -44,38 +43,7 @@ export const SettingsPage: React.FC = () => {
   }
 
   return (
-    <div className="max-w-2xl space-y-6">
-      {/* Optional memory-only dashboard auth token */}
-      <div className="rounded-xl bg-white border border-slate-200 p-5 shadow-xs space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-          <KeyRound className="h-4 w-4 text-indigo-600" />
-          <span>Dashboard API Bearer Token (In-Memory Only)</span>
-        </div>
-        <p className="text-xs text-slate-500">
-          If <code>QA_BOT_API_TOKEN</code> is enabled on the backend, enter it here. Tokens are kept
-          only in memory and never stored in browser localStorage.
-        </p>
-        <div className="flex gap-2">
-          <input
-            type="password"
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            placeholder="Optional API token"
-            className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-          />
-          <button
-            type="button"
-            onClick={() => {
-              setApiToken(tokenInput)
-              load()
-            }}
-            className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
-          >
-            Apply
-          </button>
-        </div>
-      </div>
-
+    <div className="max-w-2xl mx-auto space-y-6">
       {error && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
           {error}

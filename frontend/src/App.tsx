@@ -1,7 +1,6 @@
 import React, { useState } from 'react'
 import { Layout } from './components/Layout'
 import { AnalyticsPage } from './pages/AnalyticsPage'
-import { EnvironmentPage } from './pages/EnvironmentPage'
 import { HistoryPage } from './pages/HistoryPage'
 import { LiveExecutionPage } from './pages/LiveExecutionPage'
 import { NewTestPage } from './pages/NewTestPage'
@@ -9,7 +8,6 @@ import { OverviewPage } from './pages/OverviewPage'
 import { ReportsPage } from './pages/ReportsPage'
 import { ScreenshotsPage } from './pages/ScreenshotsPage'
 import { SettingsPage } from './pages/SettingsPage'
-import { WorkflowsPage } from './pages/WorkflowsPage'
 import type { PageId } from './types/qa'
 
 export const App: React.FC = () => {
@@ -61,9 +59,7 @@ export const App: React.FC = () => {
       {activePage === 'reports' && (
         <ReportsPage runId={selectedRunId} onSelectRun={handleSelectRun} />
       )}
-      {activePage === 'workflows' && <WorkflowsPage onReplayed={handleExecutionStarted} />}
       {activePage === 'analytics' && <AnalyticsPage />}
-      {activePage === 'environment' && <EnvironmentPage />}
       {activePage === 'settings' && <SettingsPage />}
     </Layout>
   )

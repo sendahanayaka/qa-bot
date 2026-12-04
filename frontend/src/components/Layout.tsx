@@ -5,11 +5,9 @@ import {
   Bot,
   Camera,
   FileWarning,
-  GitBranch,
   History,
   LayoutDashboard,
   Menu,
-  Monitor,
   PlayCircle,
   RefreshCw,
   Settings,
@@ -30,9 +28,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'history', label: 'Test History', icon: History },
   { id: 'screenshots', label: 'Screenshots & Evidence', icon: Camera },
   { id: 'reports', label: 'Reports & Bug Analysis', icon: FileWarning },
-  { id: 'workflows', label: 'Workflows', icon: GitBranch },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-  { id: 'environment', label: 'Browser & Desktop', icon: Monitor },
   { id: 'settings', label: 'Settings', icon: Settings },
 ]
 

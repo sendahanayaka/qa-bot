@@ -5,9 +5,7 @@ export type PageId =
   | 'history'
   | 'screenshots'
   | 'reports'
-  | 'workflows'
   | 'analytics'
-  | 'environment'
   | 'settings'
 
 export type RunStatus =

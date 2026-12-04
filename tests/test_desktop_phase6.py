@@ -669,3 +669,69 @@ def test_agent_stops_when_exact_text_already_present_or_ctrl_a_uncertain_or_no_p
     assert res3.status == RunStatus.FAILED
     assert "repeated identical action" in res3.summary.lower()
     assert res3.steps_executed == 2
+
+
+def test_resolve_single_control_finds_depth_7_and_8_controls(tmp_path) -> None:
+    """_resolve_single_control must reach at least as deep as _observe (depth 7+)."""
+    from types import SimpleNamespace
+    from qa_bot.desktop.engine import WindowsDesktopEngine
+
+    class _FakeWrapper:
+        def __init__(self, name: str, ctrl_type: str, children: list | None = None, handle: int = 1):
+            self._name = name
+            self._children = children or []
+            self.handle = handle
+            self.element_info = SimpleNamespace(
+                control_type=ctrl_type,
+                name=name,
+                automation_id=None,
+                class_name="FakeClass",
+                framework_id="UIA",
+                process_id=1234,
+                is_keyboard_focusable=True,
+                handle=handle,
+            )
+
+        def children(self):
+            return self._children
+
+        def window_text(self):
+            return self._name
+
+        def friendly_class_name(self):
+            return self.element_info.control_type
+
+        def is_visible(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def has_keyboard_focus(self):
+            return False
+
+        def rectangle(self):
+            return SimpleNamespace(left=10, top=10, right=110, bottom=60)
+
+    leaf_d8 = _FakeWrapper("Deep Target D8", "Button", handle=800)
+    leaf_d7 = _FakeWrapper("Blank workbook", "ListItem", children=[leaf_d8], handle=700)
+    node = leaf_d7
+    for lvl in range(6, 0, -1):
+        node = _FakeWrapper(f"Container_{lvl}", "Pane", children=[node], handle=lvl)
+    root_win = _FakeWrapper("App Window", "Window", children=[node], handle=9999)
+
+    paths = AppPaths(base_dir=tmp_path)
+    paths.ensure_directories()
+    eng = WindowsDesktopEngine(paths=paths)
+    eng._resolve_window_wrapper = lambda title=None, handle=None, process_id=None: (  # type: ignore[method-assign]
+        root_win,
+        WindowInfo(handle=9999, title="App Window", visible=True, enabled=True),
+    )
+
+    _, ctrl_d7, _ = eng._resolve_single_control(name="Blank workbook", control_type="ListItem", window_title="App Window")
+    assert ctrl_d7.name == "Blank workbook"
+    assert ctrl_d7.depth == 7
+
+    _, ctrl_d8, _ = eng._resolve_single_control(name="Deep Target D8", control_type="Button", window_title="App Window")
+    assert ctrl_d8.name == "Deep Target D8"
+    assert ctrl_d8.depth == 8
