@@ -735,3 +735,72 @@ def test_resolve_single_control_finds_depth_7_and_8_controls(tmp_path) -> None:
     _, ctrl_d8, _ = eng._resolve_single_control(name="Deep Target D8", control_type="Button", window_title="App Window")
     assert ctrl_d8.name == "Deep Target D8"
     assert ctrl_d8.depth == 8
+
+
+def test_desktop_engine_auto_captures_and_registers_step_screenshots(tmp_path, monkeypatch) -> None:
+    """WindowsDesktopEngine with auto_screenshots=True captures and registers step evidence."""
+    from PIL import Image
+    from qa_bot.desktop.engine import WindowsDesktopEngine
+
+    paths = AppPaths(base_dir=tmp_path)
+    paths.ensure_directories()
+    rep = RunReporter(paths=paths, run_id="desktop_shot_test", emit_terminal=False)
+    rep.start_run(initial_url="Calculator")
+
+    monkeypatch.setattr("qa_bot.desktop.engine.check_windows_support", lambda require_pywinauto=False: None)
+    monkeypatch.setattr(
+        "qa_bot.desktop.engine.capture_pil_screenshot",
+        lambda bbox=None: Image.new("RGB", (320, 240), color=(30, 40, 50)),
+    )
+
+    eng = WindowsDesktopEngine(paths=paths, run_id=rep.run_id, reporter=rep, auto_screenshots=True)
+    eng._resolve_window_wrapper = lambda title=None, handle=None, process_id=None: (  # type: ignore[method-assign]
+        None,
+        WindowInfo(
+            handle=555,
+            title="Calculator",
+            visible=True,
+            enabled=True,
+            bounding_box=DesktopBoundingBox(x=0, y=0, width=320, height=240),
+        ),
+    )
+
+    res = DesktopActionResult(
+        action="click",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=True,
+        executed=True,
+        window_title="Calculator",
+        window_handle=555,
+        verification_status=VerificationStatus.VERIFIED,
+        verification_notes="Clicked 'Five'.",
+    )
+    eng._record_step("click", "name=Five", res, 0.0)
+
+    assert len(rep.record.steps) == 1
+    assert rep.record.steps[0].action == "click"
+    assert len(rep.record.steps[0].screenshot_references) == 1
+    assert rep.record.steps[0].screenshot_references[0].startswith("screenshots/")
+    assert len(rep.record.screenshots) == 1
+    assert (paths.get_run_dir(rep.run_id) / rep.record.steps[0].screenshot_references[0]).is_file()
+
+    # auto_screenshots=False skips automatic capture
+    rep_off = RunReporter(paths=paths, run_id="desktop_shot_off", emit_terminal=False)
+    rep_off.start_run(initial_url="Calculator")
+    eng_off = WindowsDesktopEngine(paths=paths, run_id=rep_off.run_id, reporter=rep_off, auto_screenshots=False)
+    res_off = DesktopActionResult(
+        action="key",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=True,
+        executed=True,
+        window_title="Calculator",
+        window_handle=555,
+        verification_status=VerificationStatus.VERIFIED,
+        verification_notes="Sent key.",
+    )
+    eng_off._record_step("key", "5", res_off, 0.0)
+    assert len(rep_off.record.steps) == 1
+    assert rep_off.record.steps[0].screenshot_references == []
+    assert rep_off.record.screenshots == []

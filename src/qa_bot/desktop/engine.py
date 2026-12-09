@@ -493,6 +493,40 @@ class WindowsDesktopEngine(DesktopEngineInterface):
         self._active_window_title = info.title
         return info
 
+    def _try_auto_screenshot(
+        self,
+        label: str,
+        step_id: Optional[str] = None,
+        window_handle: Optional[int] = None,
+    ) -> Optional[str]:
+        """Capture a best-effort step screenshot without breaking the primary desktop action."""
+        if not self.auto_screenshots or not self.reporter:
+            return None
+        resolved_handle = window_handle or self._active_window_handle
+        try:
+            shot_res = self.capture_screenshot(
+                label=label,
+                window_handle=resolved_handle,
+                full_screen=(resolved_handle is None),
+                step_id=step_id,
+                record_step=False,
+            )
+            if shot_res.executed and shot_res.evidence:
+                return shot_res.evidence[0].file_path
+            if resolved_handle is not None:
+                fallback_res = self.capture_screenshot(
+                    label=label,
+                    window_handle=None,
+                    full_screen=True,
+                    step_id=step_id,
+                    record_step=False,
+                )
+                if fallback_res.executed and fallback_res.evidence:
+                    return fallback_res.evidence[0].file_path
+        except Exception as exc:
+            self.reporter.record_warning(f"Automatic desktop screenshot '{label}' failed: {exc}", step_id=step_id)
+        return None
+
     def _record_step(
         self,
         action: str,
@@ -506,8 +540,26 @@ class WindowsDesktopEngine(DesktopEngineInterface):
         step_id = self.reporter.next_step_id()
         duration_ms = round(max(0.0, (time.monotonic() - started_monotonic) * 1000.0), 2)
         run_dir_resolved = self.reporter.run_dir.resolve()
+        all_shot_paths: List[str] = list(screenshot_paths or [])
+        if action != "screenshot" and self.auto_screenshots and not all_shot_paths and not result.evidence:
+            auto_path = self._try_auto_screenshot(
+                f"{action}_after",
+                step_id=step_id,
+                window_handle=result.window_handle or self._active_window_handle,
+            )
+            if auto_path:
+                all_shot_paths.append(auto_path)
+                result.evidence.append(
+                    EvidenceReference(
+                        evidence_type="screenshot",
+                        file_path=auto_path,
+                        description=f"Automatic desktop screenshot for {action}",
+                    )
+                )
+
         rel_refs: List[str] = []
         for p_str in (screenshot_paths or []):
+        for p_str in all_shot_paths:
             try:
                 rel_refs.append(str(Path(p_str).resolve().relative_to(run_dir_resolved)).replace("\\", "/"))
             except ValueError:
@@ -515,8 +567,12 @@ class WindowsDesktopEngine(DesktopEngineInterface):
         for ev in result.evidence:
             try:
                 rel_refs.append(str(Path(ev.file_path).resolve().relative_to(run_dir_resolved)).replace("\\", "/"))
+                rel = str(Path(ev.file_path).resolve().relative_to(run_dir_resolved)).replace("\\", "/")
             except ValueError:
                 rel_refs.append(ev.file_path)
+                rel = ev.file_path
+            if rel not in rel_refs:
+                rel_refs.append(rel)
 
         if result.verification_status == VerificationStatus.VERIFIED:
             step_status = StepStatus.COMPLETED
@@ -1049,6 +1105,7 @@ class WindowsDesktopEngine(DesktopEngineInterface):
         window_handle: Optional[int] = None,
         full_screen: bool = True,
         step_id: Optional[str] = None,
+        record_step: bool = True,
     ) -> DesktopActionResult:
         t0 = time.monotonic()
         try:
@@ -1061,6 +1118,7 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                 _, info = self._resolve_window_wrapper(handle=resolved_handle)
                 win_title = info.title
                 if info.bounding_box:
+                if info.bounding_box and info.bounding_box.width > 0 and info.bounding_box.height > 0:
                     b = info.bounding_box
                     bbox_tuple = (b.x, b.y, b.x + b.width, b.y + b.height)
 
@@ -1115,4 +1173,6 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                 failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
             )
         self._record_step("screenshot", label, res, t0)
+        if record_step:
+            self._record_step("screenshot", label, res, t0)
         return res
