@@ -558,7 +558,6 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                 )
 
         rel_refs: List[str] = []
-        for p_str in (screenshot_paths or []):
         for p_str in all_shot_paths:
             try:
                 rel_refs.append(str(Path(p_str).resolve().relative_to(run_dir_resolved)).replace("\\", "/"))
@@ -566,10 +565,8 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                 rel_refs.append(p_str)
         for ev in result.evidence:
             try:
-                rel_refs.append(str(Path(ev.file_path).resolve().relative_to(run_dir_resolved)).replace("\\", "/"))
                 rel = str(Path(ev.file_path).resolve().relative_to(run_dir_resolved)).replace("\\", "/")
             except ValueError:
-                rel_refs.append(ev.file_path)
                 rel = ev.file_path
             if rel not in rel_refs:
                 rel_refs.append(rel)
@@ -1117,7 +1114,6 @@ class WindowsDesktopEngine(DesktopEngineInterface):
             if not full_screen and resolved_handle is not None:
                 _, info = self._resolve_window_wrapper(handle=resolved_handle)
                 win_title = info.title
-                if info.bounding_box:
                 if info.bounding_box and info.bounding_box.width > 0 and info.bounding_box.height > 0:
                     b = info.bounding_box
                     bbox_tuple = (b.x, b.y, b.x + b.width, b.y + b.height)
@@ -1172,7 +1168,6 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                 error_message=str(exc),
                 failure_category=FailureCategory.DESKTOP_ENGINE_FAILURE,
             )
-        self._record_step("screenshot", label, res, t0)
         if record_step:
             self._record_step("screenshot", label, res, t0)
         return res
