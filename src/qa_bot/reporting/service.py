@@ -3,10 +3,12 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Dict, Optional
 import click
 
 from qa_bot.config.settings import ReportsConfig
+from qa_bot.core.cancellation import RunCancellation
 from qa_bot.core.models import ExecutionEvent, RunRecord, ScreenshotRecord, StepRecord
 from qa_bot.core.run_id import generate_run_id
 from qa_bot.core.status import EventType, RunStatus, StepStatus, VerificationStatus
@@ -37,12 +39,14 @@ class RunReporter:
         reports_config: Optional[ReportsConfig] = None,
         record: Optional[RunRecord] = None,
         progress_callback: Optional[Callable[[ExecutionEvent], None]] = None,
+        cancel_event: Optional[Event] = None,
     ) -> None:
         self.paths = paths
         self.run_id = run_id or (record.run_id if record else generate_run_id(prefix="browser"))
         self.emit_terminal = emit_terminal
         self.reports_config = reports_config or ReportsConfig()
         self.progress_callback = progress_callback
+        self.cancel_event = cancel_event
 
         self.run_dir = self.paths.get_run_dir(self.run_id, create=True)
         self.run_json_path = self.paths.get_run_json_path(self.run_id)
@@ -240,6 +244,14 @@ class RunReporter:
         )
         self.save_run_record()
 
+    def resolve_final_status(self, status: RunStatus) -> RunStatus:
+        event = self.cancel_event
+        if isinstance(event, RunCancellation):
+            return event.finalize(status)
+        if event is not None and event.is_set():
+            return RunStatus.CANCELLED
+        return status
+
     def finalize(
         self,
         status: RunStatus = RunStatus.COMPLETED,
@@ -247,8 +259,11 @@ class RunReporter:
         error_summary: Optional[str] = None,
     ) -> Dict[str, str]:
         """Finalize run status, emit terminal run event, and generate JSON/HTML reports."""
+        status = self.resolve_final_status(status)
         if self._finalized and self.record.status == status:
             return dict(self.record.report_paths)
+        if status == RunStatus.CANCELLED:
+            error_summary = "Run cancelled by user or caller."
 
         ended_at = _utc_now()
         self.record.ended_at = ended_at
@@ -264,6 +279,8 @@ class RunReporter:
 
         if status == RunStatus.COMPLETED:
             self.emit_event(EventType.RUN_COMPLETED, "Completed", terminal_tag="RUN")
+        elif status == RunStatus.CANCELLED:
+            self.emit_event(EventType.RUN_CANCELLED, error_summary, terminal_tag="RUN")
         elif status == RunStatus.INTERRUPTED:
             self.emit_event(
                 EventType.RUN_INTERRUPTED,

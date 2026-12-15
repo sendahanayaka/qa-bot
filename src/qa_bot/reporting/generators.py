@@ -549,7 +549,7 @@ def _render_approvals_section(record: RunRecord) -> str:
             continue
         approved = bool(item.get("approved"))
         badge = "badge-ok" if approved else "badge-fail"
-        decision = "APPROVED" if approved else ("TIMED OUT" if item.get("timed_out") else "DENIED")
+        decision = "APPROVED" if approved else ("TIMED OUT" if item.get("timed_out") else "REJECTED")
         rows.append(
             "<tr>"
             f"<td><strong>{_esc(item.get('action') or '-')}</strong></td>"

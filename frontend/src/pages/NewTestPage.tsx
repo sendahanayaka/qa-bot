@@ -29,6 +29,7 @@ export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted }) => {
   // Shared fields
   const [goal, setGoal] = useState('')
   const [maxSteps, setMaxSteps] = useState(25)
+  const [timeoutSeconds, setTimeoutSeconds] = useState(180)
   const [approveConsequential, setApproveConsequential] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
 
@@ -106,6 +107,7 @@ export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted }) => {
               browser_channel: browserChannel,
               headless,
               max_steps: maxSteps,
+              timeout_seconds: timeoutSeconds,
               max_pages: maxPages,
               max_depth: maxDepth,
               allow_local: allowLocal,
@@ -120,6 +122,7 @@ export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted }) => {
               desktop_backend: desktopBackend,
               ocr_enabled: ocrEnabled,
               max_steps: maxSteps,
+              timeout_seconds: timeoutSeconds,
               approve_consequential: approveConsequential,
             })
       onStarted(res.run_id)
@@ -292,7 +295,8 @@ export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted }) => {
                 </div>
 
                 {browserMode === 'guided' ? (
-                  <div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
                     <label htmlFor="max-steps" className="block text-xs font-medium text-slate-700 mb-1">
                       Maximum Steps
                     </label>
@@ -305,6 +309,13 @@ export const NewTestPage: React.FC<NewTestPageProps> = ({ onStarted }) => {
                       onChange={(e) => setMaxSteps(Number(e.target.value))}
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                     />
+                    </div>
+                    <div>
+                      <label htmlFor="browser-timeout" className="block text-xs font-medium text-slate-700 mb-1">Run Timeout (seconds)</label>
+                      <input id="browser-timeout" type="number" min={5} max={600} value={timeoutSeconds}
+                        onChange={(e) => setTimeoutSeconds(Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                    </div>
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 gap-2">

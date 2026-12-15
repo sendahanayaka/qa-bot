@@ -1,7 +1,8 @@
 import { StrictMode } from 'react'
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LiveExecutionPage } from '../pages/LiveExecutionPage'
+import { App } from '../App'
 
 class MockWebSocket {
   static CONNECTING = 0
@@ -60,6 +61,7 @@ describe('LiveExecutionPage WebSocket lifecycle', () => {
   })
 
   afterEach(() => {
+    window.history.replaceState(null, '', '/')
     vi.useRealTimers()
     vi.restoreAllMocks()
   })
@@ -90,6 +92,7 @@ describe('LiveExecutionPage WebSocket lifecycle', () => {
       activeSocket.triggerMessage({
         run_id: 'run_ws_test_1',
         event_type: 'run_started',
+        sequence: 1,
         message: 'Started',
         timestamp: '2026-12-03T10:00:00Z',
       })
@@ -103,6 +106,7 @@ describe('LiveExecutionPage WebSocket lifecycle', () => {
     })
     expect(MockWebSocket.instances.length).toBe(3)
     const reconnected = MockWebSocket.instances[2]
+    expect(new URL(reconnected.url).searchParams.get('after')).toBe('1')
 
     // Duplicate replayed event is deduplicated, then terminal event arrives
     act(() => {
@@ -110,12 +114,14 @@ describe('LiveExecutionPage WebSocket lifecycle', () => {
       reconnected.triggerMessage({
         run_id: 'run_ws_test_1',
         event_type: 'run_started',
+        sequence: 1,
         message: 'Started',
         timestamp: '2026-12-03T10:00:00Z',
       })
       reconnected.triggerMessage({
         run_id: 'run_ws_test_1',
         event_type: 'execution_finished',
+        sequence: 2,
         status: 'completed',
         message: 'Completed',
         timestamp: '2026-12-03T10:00:05Z',
@@ -129,6 +135,42 @@ describe('LiveExecutionPage WebSocket lifecycle', () => {
       vi.advanceTimersByTime(5000)
     })
     expect(MockWebSocket.instances.length).toBe(3)
+  })
+
+  it('opens the selected live run from the URL after a refresh', () => {
+    window.history.replaceState(null, '', '/?liveRun=run_refresh_01')
+    render(<App />)
+    expect(within(screen.getByRole('main')).getByText('run_refresh_01')).toBeInTheDocument()
+    expect(new URL(MockWebSocket.instances[0].url).pathname).toBe('/ws/runs/run_refresh_01')
+  })
+
+  it('can cancel from a pending approval and waits for the terminal event', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/cancel')) return { ok: true, json: async () => ({ cancelled: true }) }
+      return { ok: false, status: 404, json: async () => ({}) }
+    }))
+    render(<LiveExecutionPage runId="run_cancel_01" onNavigate={vi.fn()} onSelectRun={vi.fn()} />)
+    const socket = MockWebSocket.instances[0]
+    act(() => {
+      socket.triggerOpen()
+      socket.triggerMessage({
+        run_id: 'run_cancel_01', sequence: 1, event_type: 'approval_required',
+        approval: { approval_id: 'approval_01', action: 'click', target: 'Submit', reason: 'Approval needed' },
+      })
+    })
+    const modal = screen.getByRole('dialog')
+    await act(async () => {
+      fireEvent.click(within(modal).getByRole('button', { name: 'Cancel Run' }))
+    })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Cancelling…' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'View Full Report' })).not.toBeInTheDocument()
+
+    act(() => socket.triggerMessage({
+      run_id: 'run_cancel_01', sequence: 2, event_type: 'execution_finished', status: 'cancelled',
+    }))
+    expect(screen.getByText('cancelled')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'View Full Report' })).toBeInTheDocument()
   })
 
   it('displays approval popup on approval_required, submits decision, and restores pending approval on mount', async () => {

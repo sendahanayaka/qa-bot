@@ -174,6 +174,8 @@ class WorkflowReplayer:
                 if is_conseq and self.safety.require_approval:
                     approved = bool(self.approval_callback(step, tgt_desc)) if self.approval_callback else False
                     self._record_approval(step, tgt_desc, approved, "Consequential workflow step")
+                    if self.cancel_event.is_set():
+                        break
                     if not approved:
                         final_status = RunStatus.FAILED
                         summary_msg = f"Step {step.step_index} ({step.action}) denied by approval policy."
@@ -209,6 +211,8 @@ class WorkflowReplayer:
                                 summary_msg = f"Step {step.step_index} halted after intervention: {find_msg2}"
                                 break
 
+                    if self.cancel_event.is_set():
+                        break
                     res_b = self._exec_browser_step(step, eff_url, eff_input, eff_key)
                     steps_executed += 1
                     if res_b.verification_status == VerificationStatus.VERIFIED:
@@ -247,6 +251,8 @@ class WorkflowReplayer:
                                 summary_msg = f"Step {step.step_index} halted after intervention: {find_msg2}"
                                 break
 
+                    if self.cancel_event.is_set():
+                        break
                     res_d: DesktopActionResult = self.router.execute_desktop_action(
                         action=step.action,
                         target=step.desktop_target,
@@ -280,6 +286,12 @@ class WorkflowReplayer:
             final_status = RunStatus.FAILED
             summary_msg = sanitize_text(str(exc))
         finally:
+            if self.cancel_event.is_set():
+                final_status = RunStatus.INTERRUPTED
+                summary_msg = "Workflow replay interrupted by user."
+            final_status = self.reporter.resolve_final_status(final_status)
+            if final_status == RunStatus.CANCELLED:
+                summary_msg = "Workflow replay cancelled by user or caller."
             report_paths = self.reporter.finalize(
                 status=final_status,
                 error_summary=summary_msg if final_status != RunStatus.COMPLETED else None,
@@ -332,7 +344,7 @@ class WorkflowReplayer:
         if act == "screenshot":
             return self.browser_engine.capture_screenshot(label="workflow_replay")
         if act == "wait":
-            time.sleep(min(step.wait_seconds or 1.0, 10.0))
+            self.cancel_event.wait(min(step.wait_seconds or 1.0, 10.0))
             return ActionResult(
                 action="wait",
                 dispatched=True,

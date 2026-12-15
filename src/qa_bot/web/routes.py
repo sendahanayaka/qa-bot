@@ -25,7 +25,7 @@ from qa_bot.scan.url_utils import normalize_url, validate_crawl_target
 from qa_bot.sdk.models import ScanRequest, TaskRequest, WorkflowReplayRequest
 from qa_bot.web.auth import require_api_auth, verify_ws_auth
 from qa_bot.web.issues import extract_issues_from_run
-from qa_bot.web.manager import ExecutionManager
+from qa_bot.web.manager import TERMINAL_RUN_STATUSES, ExecutionManager
 from qa_bot.workflows.store import WorkflowStore, validate_workflow_and_params
 
 
@@ -43,6 +43,7 @@ class StartRunPayload(BaseModel):
     max_pages: int = Field(default=10, ge=1, le=200)
     max_depth: int = Field(default=2, ge=0, le=10)
     max_steps: int = Field(default=25, ge=1, le=100)
+    timeout_seconds: int = Field(default=180, ge=5, le=600)
     allow_local: bool = False
     use_ai: bool = True
     approve_consequential: bool = False
@@ -246,6 +247,7 @@ def create_router(manager: ExecutionManager) -> APIRouter:
                     window_handle=payload.window_handle,
                     goal=payload.goal.strip(),
                     max_steps=payload.max_steps,
+                    timeout_seconds=payload.timeout_seconds,
                     desktop_backend=payload.desktop_backend,
                     ocr_enabled=payload.ocr_enabled,
                     approve_consequential=payload.approve_consequential,
@@ -265,6 +267,7 @@ def create_router(manager: ExecutionManager) -> APIRouter:
                     url=payload.url.strip(),
                     goal=payload.goal.strip(),
                     max_steps=payload.max_steps,
+                    timeout_seconds=payload.timeout_seconds,
                     headless=payload.headless,
                     browser_channel=payload.browser_channel,
                     allow_local=payload.allow_local,
@@ -360,8 +363,9 @@ def create_router(manager: ExecutionManager) -> APIRouter:
         store = _store()
         db_data = store.get_run(run_id)
         file_data = _load_run_json(paths, run_id)
+        execution = manager.get_execution(run_id)
 
-        if not db_data and not file_data:
+        if not db_data and not file_data and execution is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
         run_summary = (
@@ -387,6 +391,11 @@ def create_router(manager: ExecutionManager) -> APIRouter:
 
         steps = file_data.get("steps") or (db_data.get("steps") if db_data else []) or []
         events = file_data.get("events") or manager.get_events(run_id)
+        if execution is not None:
+            with execution.lock:
+                run_summary["status"] = execution.status
+                run_summary["started_at"] = run_summary["started_at"] or execution.started_at
+                run_summary["ended_at"] = run_summary["ended_at"] or execution.ended_at
         screenshots = _build_screenshot_items(paths, run_id, file_data)
         issues = extract_issues_from_run(run_id, file_data or {"steps": steps, "events": events})
         warnings = [e for e in events if str(e.get("event_type")) == "warning_generated"]
@@ -695,12 +704,33 @@ def create_router(manager: ExecutionManager) -> APIRouter:
         return get_settings()
 
     @router.websocket("/ws/runs/{run_id}")
-    async def ws_run_events(websocket: WebSocket, run_id: str, token: Optional[str] = None) -> None:
+    async def ws_run_events(
+        websocket: WebSocket, run_id: str, token: Optional[str] = None, after: int = Query(default=0, ge=0),
+    ) -> None:
         if not await verify_ws_auth(websocket, token=token):
             return
         await websocket.accept()
+        execution = manager.get_execution(run_id)
+        if execution is None:
+            def _read_persisted_run() -> Dict[str, Any]:
+                detail = _store().get_run(run_id)
+                return detail["run"] if detail else _load_run_json(paths, run_id)
+
+            try:
+                persisted = await asyncio.to_thread(_read_persisted_run)
+            except HTTPException:
+                await websocket.close(code=4404)
+                return
+            run_status = persisted.get("status")
+            if run_status in TERMINAL_RUN_STATUSES:
+                await websocket.send_json({
+                    "run_id": run_id, "event_type": "execution_finished", "stage": "completion",
+                    "status": run_status, "message": f"Run finished with status {run_status}",
+                })
+            await websocket.close(code=1000 if run_status in TERMINAL_RUN_STATUSES else 4404)
+            return
         loop = asyncio.get_running_loop()
-        queue = manager.subscribe(run_id, loop)
+        changed = manager.subscribe(execution, loop)
 
         async def _drain_client() -> None:
             try:
@@ -710,20 +740,28 @@ def create_router(manager: ExecutionManager) -> APIRouter:
                         break
             except (WebSocketDisconnect, ConnectionResetError, RuntimeError, OSError):
                 pass
+            finally:
+                changed.set()
 
         reader_task = asyncio.create_task(_drain_client())
         try:
             while not reader_task.done():
-                try:
-                    msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                changed.clear()
+                events, run_status = manager.events_since(execution, after)
+                if events and events[0]["sequence"] > after + 1:
+                    await websocket.send_json({
+                        "event_type": "event_history_gap", "run_id": run_id,
+                        "message": "Earlier live events are no longer retained. Showing the available events.",
+                    })
+                for msg in events:
                     await websocket.send_json(msg)
-                    if msg.get("event_type") in ("execution_finished", "run_failed", "run_cancelled"):
-                        await websocket.close(code=1000)
-                        break
+                    after = msg["sequence"]
+                if run_status in TERMINAL_RUN_STATUSES:
+                    await websocket.close(code=1000)
+                    break
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=15.0)
                 except asyncio.TimeoutError:
-                    if manager.is_terminal(run_id) and queue.empty():
-                        await websocket.close(code=1000)
-                        break
                     await websocket.send_json({"event_type": "heartbeat", "run_id": run_id})
         except (WebSocketDisconnect, ConnectionResetError, RuntimeError, OSError):
             pass
@@ -731,8 +769,8 @@ def create_router(manager: ExecutionManager) -> APIRouter:
             reader_task.cancel()
             try:
                 await reader_task
-            except BaseException:
+            except asyncio.CancelledError:
                 pass
-            manager.unsubscribe(run_id, loop, queue)
+            manager.unsubscribe(execution, loop, changed)
 
     return router

@@ -479,9 +479,9 @@ def test_agent_consequential_refusal_step_limit_redirect_and_cancellation(tmp_pa
         approval_callback=lambda act, reason: False,
     )
     res1 = agent1.run(url="https://example.com", goal="Test checkout")
-    assert res1.status == RunStatus.FAILED
+    assert res1.status == RunStatus.INTERRUPTED
     assert eng1.click.call_count == 0
-    assert "refused" in res1.summary.lower()
+    assert "approval denied" in res1.summary.lower()
 
     # 2. Step limit reached
     rep2 = RunReporter(paths=paths, emit_terminal=False)

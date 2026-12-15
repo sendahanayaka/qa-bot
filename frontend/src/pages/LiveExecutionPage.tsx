@@ -24,7 +24,11 @@ interface LiveEvent {
   approval_id?: string
   approved?: boolean
   timed_out?: boolean
+  cancelled?: boolean
+  sequence?: number
 }
+
+const terminalStatuses = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'timed_out'])
 
 export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
   runId,
@@ -37,6 +41,7 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
   const [status, setStatus] = useState<string>('running')
   const [elapsedSec, setElapsedSec] = useState<number>(0)
   const [cancelling, setCancelling] = useState(false)
+  const [streamUnavailable, setStreamUnavailable] = useState(false)
   const [pendingApproval, setPendingApproval] = useState<PendingApprovalItem | null>(null)
   const [submittingApproval, setSubmittingApproval] = useState(false)
   const [approvalNotice, setApprovalNotice] = useState<string | null>(null)
@@ -44,15 +49,24 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
   const retryRef = useRef<number | null>(null)
   const statusRef = useRef<string>(status)
   const resolvedApprovalIdsRef = useRef<Set<string>>(new Set())
+  const detailRequest = useRef(0)
+  const approvalRevision = useRef(0)
 
   const updateStatus = (next: string) => {
+    if (terminalStatuses.has(statusRef.current) || (statusRef.current === 'cancelling' && !terminalStatuses.has(next))) return
     statusRef.current = next
     setStatus(next)
+    if (next === 'cancelling' || terminalStatuses.has(next)) {
+      approvalRevision.current += 1
+      setPendingApproval(null)
+    }
   }
 
   const refreshDetail = async (rid: string) => {
+    const request = ++detailRequest.current
     try {
       const res = await api.getRunDetail(rid)
+      if (request !== detailRequest.current) return
       setDetail(res)
       if (res.run.status) updateStatus(res.run.status)
     } catch {
@@ -61,8 +75,10 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
   }
 
   const syncPendingApproval = async (rid: string) => {
+    const revision = ++approvalRevision.current
     try {
       const res = await api.getPendingApproval(rid)
+      if (revision !== approvalRevision.current || statusRef.current === 'cancelling' || terminalStatuses.has(statusRef.current)) return
       if (
         res.pending_approval &&
         !resolvedApprovalIdsRef.current.has(res.pending_approval.approval_id)
@@ -84,18 +100,20 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
     setPendingApproval(null)
     setApprovalNotice(null)
     setApprovalError(null)
+    setStreamUnavailable(false)
+    setWsConnected(false)
     resolvedApprovalIdsRef.current.clear()
-    updateStatus('running')
+    statusRef.current = 'running'
+    setStatus('running')
     setElapsedSec(0)
     let active = true
     let ws: WebSocket | null = null
     let attempt = 0
-    const seenEventKeys = new Set<string>()
-    const terminalStatuses = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'timed_out'])
+    let lastSequence = 0
 
     const connect = () => {
       if (!active || terminalStatuses.has(statusRef.current.toLowerCase())) return
-      const socket = new WebSocket(getRunWebSocketUrl(runId))
+      const socket = new WebSocket(getRunWebSocketUrl(runId, lastSequence))
       ws = socket
 
       socket.onopen = () => {
@@ -116,28 +134,37 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
         try {
           const msg = JSON.parse(evt.data) as LiveEvent
           if (msg.event_type === 'heartbeat') return
-          const key = `${msg.timestamp || ''}|${msg.event_type}|${msg.step_id || ''}|${msg.approval_id || msg.approval?.approval_id || ''}|${msg.message || ''}`
-          if (!seenEventKeys.has(key)) {
-            seenEventKeys.add(key)
-            setEvents((prev) => [...prev.slice(-299), msg])
+          if (msg.sequence != null) {
+            if (msg.sequence <= lastSequence) return
+            lastSequence = msg.sequence
+          }
+          setEvents((prev) => [...prev.slice(-499), msg])
+          if (msg.event_type === 'event_history_gap') {
+            setApprovalNotice(msg.message || 'Earlier live events are no longer retained.')
+            void refreshDetail(runId)
+            void syncPendingApproval(runId)
           }
 
-          if (msg.event_type === 'approval_required' && msg.approval) {
+          if (msg.event_type === 'approval_required' && msg.approval && !terminalStatuses.has(statusRef.current)) {
+            approvalRevision.current += 1
             if (!resolvedApprovalIdsRef.current.has(msg.approval.approval_id)) {
               setPendingApproval(msg.approval)
               setApprovalError(null)
             }
           } else if (msg.event_type === 'approval_resolved') {
+            approvalRevision.current += 1
             if (msg.approval_id) {
               resolvedApprovalIdsRef.current.add(msg.approval_id)
             }
             setPendingApproval((curr) =>
               curr && (!msg.approval_id || curr.approval_id === msg.approval_id) ? null : curr,
             )
-            if (msg.timed_out) {
-              setApprovalNotice('Approval request timed out; the action was safely denied.')
+            if (msg.cancelled) {
+              setApprovalNotice('Pending approval closed because the run was cancelled.')
+            } else if (msg.timed_out) {
+              setApprovalNotice('Approval request timed out. The action was not executed.')
             } else if (msg.approved === false) {
-              setApprovalNotice('Action denied by user; execution stopped safely without running it.')
+              setApprovalNotice('Action rejected. Execution stopped before the action ran.')
             } else if (msg.approved === true) {
               setApprovalNotice('Approval granted; executing action.')
             }
@@ -162,9 +189,15 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
         setWsConnected(false)
       }
 
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (!active) return
         setWsConnected(false)
+        if (event.code === 4404) {
+          setStreamUnavailable(true)
+          setPendingApproval(null)
+          void refreshDetail(runId)
+          return
+        }
         if (terminalStatuses.has(statusRef.current.toLowerCase())) {
           return
         }
@@ -186,6 +219,8 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
 
     return () => {
       active = false
+      detailRequest.current += 1
+      approvalRevision.current += 1
       window.clearInterval(timer)
       if (retryRef.current) window.clearTimeout(retryRef.current)
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -224,16 +259,16 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
       e.event_type.includes('warning') ||
       e.event_type.includes('error'),
   )
-  const isTerminal = ['completed', 'failed', 'cancelled', 'interrupted', 'timed_out'].includes(
-    status.toLowerCase(),
-  )
+  const isTerminal = terminalStatuses.has(status)
 
   const handleCancel = async () => {
     setCancelling(true)
     try {
-      await api.cancelRun(runId)
-      updateStatus('cancelled')
-      setPendingApproval(null)
+      const result = await api.cancelRun(runId)
+      if (result.cancelled) updateStatus('cancelling')
+      else void refreshDetail(runId)
+    } catch (err) {
+      setApprovalNotice(err instanceof Error ? err.message : 'Could not cancel the run.')
     } finally {
       setCancelling(false)
     }
@@ -273,7 +308,7 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
               }`}
             >
               {wsConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-              {wsConnected ? 'Live WebSocket' : 'Reconnecting...'}
+              {wsConnected ? 'Live WebSocket' : isTerminal ? 'Run ended' : streamUnavailable ? 'Live stream unavailable' : 'Reconnecting...'}
             </span>
           </div>
           <div className="mt-1 text-xs text-slate-500">
@@ -295,14 +330,14 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
           >
             <RefreshCw className="h-3.5 w-3.5" /> Refresh
           </button>
-          {!isTerminal && (
+          {!isTerminal && !streamUnavailable && (
             <button
               type="button"
-              disabled={cancelling}
+              disabled={cancelling || status === 'cancelling'}
               onClick={() => void handleCancel()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
             >
-              <OctagonX className="h-3.5 w-3.5" /> Cancel Run
+              <OctagonX className="h-3.5 w-3.5" /> {status === 'cancelling' ? 'Cancelling…' : 'Cancel Run'}
             </button>
           )}
           {isTerminal && (
@@ -353,7 +388,7 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
               <div className="text-slate-400">Waiting for live events from QA Bot...</div>
             ) : (
               events.map((ev, idx) => (
-                <div key={`${ev.timestamp || idx}-${idx}`} className="flex gap-2">
+                <div key={ev.sequence ?? `${ev.timestamp || idx}-${idx}`} className="flex gap-2">
                   <span className="text-slate-500 shrink-0">
                     {ev.timestamp ? ev.timestamp.slice(11, 19) : '--:--:--'}
                   </span>
@@ -512,12 +547,20 @@ export const LiveExecutionPage: React.FC<LiveExecutionPageProps> = ({
               <div className="px-6 py-3.5 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-2.5">
                 <button
                   type="button"
+                  disabled={cancelling}
+                  onClick={() => void handleCancel()}
+                  className="mr-auto inline-flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                >
+                  <OctagonX className="h-3.5 w-3.5" /> Cancel Run
+                </button>
+                <button
+                  type="button"
                   disabled={submittingApproval}
                   onClick={() => void handleApprovalDecision('deny')}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors disabled:opacity-50"
                 >
                   <X className="h-3.5 w-3.5" />
-                  {submittingApproval ? 'Submitting...' : 'Deny'}
+                  {submittingApproval ? 'Submitting...' : 'Reject'}
                 </button>
                 <button
                   type="button"

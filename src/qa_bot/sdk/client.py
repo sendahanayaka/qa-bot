@@ -154,6 +154,7 @@ class QABotClient:
         progress_callback: Optional[ProgressCallback] = None,
         total_hint: Optional[float] = None,
         prefix: str = "browser",
+        cancel_event: Optional[threading.Event] = None,
     ) -> RunReporter:
         step_counter = {"n": 0}
 
@@ -180,6 +181,7 @@ class QABotClient:
             emit_terminal=emit_terminal,
             reports_config=self.config.reports,
             progress_callback=_on_evt if progress_callback else None,
+            cancel_event=cancel_event,
         )
 
     def scan(
@@ -187,6 +189,7 @@ class QABotClient:
         request: ScanRequest,
         *,
         progress_callback: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> RunExecutionResponse:
         """Run a bounded Autonomous Website Scan using shared WebsiteScanner & Orchestrator."""
         norm_url = normalize_url(request.url) or request.url
@@ -221,7 +224,9 @@ class QABotClient:
         if request.headless is not None:
             browser_cfg.headless = request.headless
 
-        reporter = self._make_reporter(progress_callback=progress_callback, total_hint=float(request.max_pages))
+        reporter = self._make_reporter(
+            progress_callback=progress_callback, total_hint=float(request.max_pages), cancel_event=cancel_event,
+        )
         engine = BrowserEngine(paths=self.paths, config=browser_cfg, run_id=reporter.run_id, reporter=reporter)
         orch = AutonomousScanOrchestrator(
             engine=engine,
@@ -233,6 +238,7 @@ class QABotClient:
             allow_local=request.allow_local,
             use_ai=request.use_ai,
             execute_tests=request.execute_tests,
+            cancel_event=cancel_event,
         )
         summary = orch.run(url=norm_url, scope=crawl_scope, keep_open=False)
         return _build_execution_response(
@@ -285,6 +291,7 @@ class QABotClient:
             progress_callback=progress_callback,
             total_hint=float(request.max_steps),
             prefix="desktop" if request.mode == "desktop" else "browser",
+            cancel_event=cancel_event,
         )
 
         if request.mode == "browser":
@@ -305,7 +312,10 @@ class QABotClient:
                     allow_local=request.allow_local,
                     cancel_event=cancel_event,
                 )
-                res = agent.run(url=safe_url, goal=request.goal, max_steps=request.max_steps)
+                res = agent.run(
+                    url=safe_url, goal=request.goal, max_steps=request.max_steps,
+                    timeout_seconds=request.timeout_seconds,
+                )
                 return _build_execution_response(
                     reporter.record,
                     summary=res.summary,
@@ -372,6 +382,8 @@ class QABotClient:
         except Exception as exc:
             if reporter.record.status == RunStatus.RUNNING:
                 reporter.finalize(status=RunStatus.FAILED, error_summary=sanitize_text(str(exc)))
+            if reporter.record.status == RunStatus.CANCELLED:
+                return _build_execution_response(reporter.record, summary=reporter.record.error_summary or "")
             raise
 
     @staticmethod
@@ -402,6 +414,8 @@ class QABotClient:
                 continue
 
         # Attempt safe non-shell launch only when cleaned token is a clean executable name
+        if cancel_event and cancel_event.is_set():
+            raise SDKValidationError("Desktop startup cancelled by user.")
         launched = False
         if cleaned and re.fullmatch(r"[A-Za-z0-9._-]+", cleaned):
             exe = shutil.which(cleaned) or shutil.which(f"{cleaned}.exe")
@@ -415,6 +429,8 @@ class QABotClient:
         # Fallback: dynamically discover installed Windows Start Menu / UWP apps via Get-StartApps
         if not launched and cleaned:
             app_entry = QABotClient._find_start_app(cleaned)
+            if cancel_event and cancel_event.is_set():
+                raise SDKValidationError("Desktop startup cancelled by user.")
             if app_entry:
                 app_name, app_id = app_entry
                 if allowed_apps and app_name.lower() not in [a.lower() for a in allowed_apps]:
@@ -428,7 +444,11 @@ class QABotClient:
             while time.monotonic() < deadline:
                 if cancel_event and cancel_event.is_set():
                     raise SDKValidationError("Desktop startup cancelled by user.")
-                time.sleep(0.3)
+                if cancel_event:
+                    if cancel_event.wait(0.3):
+                        raise SDKValidationError("Desktop startup cancelled by user.")
+                else:
+                    time.sleep(0.3)
                 for cand in candidates:
                     try:
                         win = d_engine.select_window(title=cand)
@@ -484,6 +504,7 @@ class QABotClient:
         *,
         progress_callback: Optional[ProgressCallback] = None,
         approval_callback: Optional[Callable[[Any, str], bool]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> RunExecutionResponse:
         """Validate and replay a saved workflow via shared WorkflowReplayer."""
         store = WorkflowStore(self.paths.workflows_dir)
@@ -502,7 +523,9 @@ class QABotClient:
             allowed_domains=safety_cfg.allowed_domains,
         )
 
-        reporter = self._make_reporter(progress_callback=progress_callback, total_hint=float(len(wf.steps)))
+        reporter = self._make_reporter(
+            progress_callback=progress_callback, total_hint=float(len(wf.steps)), cancel_event=cancel_event,
+        )
         needs_browser = any(s.engine == EngineType.CDP_BROWSER for s in wf.steps)
         needs_desktop = any(s.engine == EngineType.WINDOWS_DESKTOP for s in wf.steps)
 
@@ -513,27 +536,31 @@ class QABotClient:
             if request.headless is not None:
                 b_cfg.headless = request.headless
             browser_engine = BrowserEngine(paths=self.paths, config=b_cfg, run_id=reporter.run_id, reporter=reporter)
-            browser_engine.start(initial_url="about:blank")
-        if needs_desktop:
-            desktop_engine = WindowsDesktopEngine(
-                paths=self.paths,
-                config=self.config.desktop,
-                run_id=reporter.run_id,
-                reporter=reporter,
-            )
-
-        replayer = WorkflowReplayer(
-            reporter=reporter,
-            safety=safety_cfg,
-            browser_engine=browser_engine,
-            desktop_engine=desktop_engine,
-            approval_callback=approval_callback or (lambda _s, _t: bool(request.approve_consequential)),
-            intervention_callback=lambda _s, _r: False,
-            allow_local=request.allow_local,
-        )
         try:
+            if browser_engine is not None and not (cancel_event and cancel_event.is_set()):
+                browser_engine.start(initial_url="about:blank")
+            if needs_desktop and not (cancel_event and cancel_event.is_set()):
+                desktop_engine = WindowsDesktopEngine(
+                    paths=self.paths, config=self.config.desktop, run_id=reporter.run_id, reporter=reporter,
+                )
+            replayer = WorkflowReplayer(
+                reporter=reporter,
+                safety=safety_cfg,
+                browser_engine=browser_engine,
+                desktop_engine=desktop_engine,
+                approval_callback=approval_callback or (lambda _s, _t: bool(request.approve_consequential)),
+                intervention_callback=lambda _s, _r: False,
+                allow_local=request.allow_local,
+                cancel_event=cancel_event,
+            )
             res = replayer.replay(wf, request.params)
             return _build_execution_response(reporter.record, summary=res.summary)
+        except Exception as exc:
+            if reporter.record.status == RunStatus.RUNNING:
+                reporter.finalize(status=RunStatus.FAILED, error_summary=sanitize_text(str(exc)))
+            if reporter.record.status == RunStatus.CANCELLED:
+                return _build_execution_response(reporter.record, summary=reporter.record.error_summary or "")
+            raise
         finally:
             if browser_engine is not None:
                 browser_engine.close(keep_open=False, run_status=reporter.record.status)

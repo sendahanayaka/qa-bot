@@ -212,12 +212,14 @@ def test_web_api_auth_settings_start_and_websocket(tmp_path: Path, monkeypatch) 
 
     def _fake_start(req):
         rid = "browser_live_001"
+        from qa_bot.core.cancellation import RunCancellation
         from qa_bot.web.manager import ActiveExecution
 
-        exe = ActiveExecution(mode="task_browser", cancel_event=__import__("threading").Event())
+        exe = ActiveExecution(mode="task_browser", cancel_event=RunCancellation())
         exe.run_id = rid
         exe.status = "running"
-        exe.events.append({"run_id": rid, "event_type": "run_started", "stage": "initialization", "message": "Started"})
+        with exe.lock:
+            manager._publish_locked(exe, {"run_id": rid, "event_type": "run_started", "stage": "initialization", "message": "Started"})
         manager._executions[rid] = exe
         return rid
 
@@ -236,10 +238,10 @@ def test_web_api_auth_settings_start_and_websocket(tmp_path: Path, monkeypatch) 
         assert msg["event_type"] == "run_started"
 
 
-def test_websocket_closes_cleanly_on_terminal_event_and_handles_full_queue(tmp_path: Path) -> None:
-    import asyncio
-    import threading
-    from qa_bot.web.manager import ActiveExecution
+def test_websocket_replays_retained_events_and_closes_on_completion(tmp_path: Path) -> None:
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+    from qa_bot.sdk.models import RunExecutionResponse, SDKProgressEvent
 
     paths = AppPaths(base_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
     paths.ensure_directories()
@@ -247,34 +249,31 @@ def test_websocket_closes_cleanly_on_terminal_event_and_handles_full_queue(tmp_p
     manager = app.state.execution_manager
     client = TestClient(app)
 
-    rid = "browser_ws_term_01"
-    exe = ActiveExecution(mode="task_browser", cancel_event=threading.Event())
-    exe.run_id = rid
-    exe.status = "completed"
-    exe.events.append(
-        {
-            "run_id": rid,
-            "event_type": "execution_finished",
-            "stage": "completion",
-            "status": "completed",
-            "message": "Done",
-        }
-    )
-    manager._executions[rid] = exe
+    def run(_client, progress, _approve, _cancel):
+        rid = "browser_ws_term_01"
+        for index in range(600):
+            progress(SDKProgressEvent(run_id=rid, stage="execution", event_type="step_started", message=str(index)))
+        return RunExecutionResponse(run_id=rid, mode="task_browser", status="completed", summary="Done")
 
-    # Verify _publish handles a full queue without raising QueueFull
-    loop = asyncio.new_event_loop()
-    try:
-        q = manager.subscribe(rid, loop)
-        for _ in range(300):
-            manager._publish(rid, {"run_id": rid, "event_type": "step_started", "message": "x"})
-        loop.run_until_complete(asyncio.sleep(0.01))
-        assert q.qsize() <= 256
-        manager.unsubscribe(rid, loop, q)
-    finally:
-        loop.close()
+    rid = manager.start_execution("task_browser", run)
+    # Wait for the producer to finish before replaying its retained snapshot.
+    import time
+    deadline = time.monotonic() + 5
+    while not manager.is_terminal(rid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert manager.is_terminal(rid)
 
     with client.websocket_connect(f"/ws/runs/{rid}") as ws:
-        msg = ws.receive_json()
-        assert msg["event_type"] == "execution_finished"
-        assert msg["status"] == "completed"
+        assert ws.receive_json()["event_type"] == "event_history_gap"
+        events = [ws.receive_json() for _ in range(500)]
+        assert [event["sequence"] for event in events] == list(range(102, 602))
+        assert events[-1]["event_type"] == "execution_finished"
+        assert events[-1]["status"] == "completed"
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 1000
+
+    with client.websocket_connect(f"/ws/runs/{rid}?after=599") as ws:
+        assert ws.receive_json()["sequence"] == 600
+        assert ws.receive_json() == events[-1]
+    assert manager.cancel(rid) is False

@@ -264,7 +264,9 @@ class WebsiteScanner:
                 continue
 
             if len(discovered_pages) > 0 and self.config.request_pacing_ms > 0:
-                time.sleep(self.config.request_pacing_ms / 1000.0)
+                if self.cancel_event.wait(self.config.request_pacing_ms / 1000.0):
+                    stop_reason = ScanStopReason.USER_CANCELLED
+                    break
 
             max_depth_reached = max(max_depth_reached, depth)
             visited_urls.add(current_url)
@@ -288,6 +290,9 @@ class WebsiteScanner:
                 current_url,
                 timeout=nav_timeout,
             )
+            if self.cancel_event.is_set():
+                stop_reason = ScanStopReason.USER_CANCELLED
+                break
             if nav_res.verification_status == VerificationStatus.FAILED:
                 err_msg = nav_res.error_message or nav_res.verification_notes
                 discovered_pages.append(

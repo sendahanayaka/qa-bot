@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import datetime, timezone
-import inspect
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -12,12 +12,15 @@ import uuid
 
 from qa_bot.config.loader import load_config
 from qa_bot.config.settings import QABotConfig
+from qa_bot.core.cancellation import RunCancellation
+from qa_bot.core.status import RunStatus
 from qa_bot.paths.manager import AppPaths
 from qa_bot.reporting.sanitizer import sanitize_text
-from qa_bot.sdk.client import QABotClient, SDKValidationError
+from qa_bot.sdk.client import QABotClient
 from qa_bot.sdk.models import SDKProgressEvent, ScanRequest, TaskRequest, WorkflowReplayRequest
 
 TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled", "interrupted", "timed_out")
+EVENT_HISTORY_LIMIT = 500
 
 
 class PendingApproval:
@@ -57,22 +60,34 @@ class PendingApproval:
         }
 
 
+class ApprovalDecision:
+    def __init__(self, approved: bool, status: str, reason: str) -> None:
+        self.approved = approved
+        self.status = status
+        self.reason = reason
+
+    def __bool__(self) -> bool:
+        return self.approved
+
+
 class ActiveExecution:
     """Tracks a single in-flight or recently completed execution in memory."""
 
-    def __init__(self, mode: str, cancel_event: threading.Event) -> None:
+    def __init__(self, mode: str, cancel_event: RunCancellation) -> None:
         self.run_id: Optional[str] = None
         self.mode = mode
         self.status = "starting"
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.ended_at: Optional[str] = None
         self.cancel_event = cancel_event
-        self.events: List[Dict[str, Any]] = []
+        self.events: deque[Dict[str, Any]] = deque(maxlen=EVENT_HISTORY_LIMIT)
+        self.sequence = 0
         self.error: Optional[str] = None
         self.ready_event = threading.Event()
         self.initialized: bool = False
         self.lock = threading.Lock()
         self.pending_approval: Optional[PendingApproval] = None
+        self.subscribers: Set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
 
 
 class ExecutionManager:
@@ -92,59 +107,53 @@ class ExecutionManager:
         self.startup_timeout_seconds = max(0.1, float(startup_timeout_seconds))
         self._lock = threading.Lock()
         self._executions: Dict[str, ActiveExecution] = {}
-        self._subscribers: Dict[str, Set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[Dict[str, Any]]]]] = {}
 
     def _client(self) -> QABotClient:
         return QABotClient(config=load_config()[0], paths=self.paths)
 
-    def _publish(self, run_id: str, payload: Dict[str, Any]) -> None:
+    def get_execution(self, run_id: str) -> Optional[ActiveExecution]:
         with self._lock:
-            subs = list(self._subscribers.get(run_id, set()))
-        for loop, queue in subs:
-            if not loop.is_closed():
-                def _enqueue(q: asyncio.Queue[Dict[str, Any]] = queue, item: Dict[str, Any] = payload) -> None:
-                    if q.full():
-                        try:
-                            q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            pass
-                    try:
-                        q.put_nowait(item)
-                    except asyncio.QueueFull:
-                        pass
-
-                loop.call_soon_threadsafe(_enqueue)
+            return self._executions.get(run_id)
 
     def is_terminal(self, run_id: str) -> bool:
-        with self._lock:
-            exe = self._executions.get(run_id)
-            if not exe:
-                return False
+        exe = self.get_execution(run_id)
+        if exe is None:
+            return False
+        with exe.lock:
             return exe.status in TERMINAL_RUN_STATUSES
 
-    def subscribe(self, run_id: str, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[Dict[str, Any]]:
-        queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=256)
-        with self._lock:
-            self._subscribers.setdefault(run_id, set()).add((loop, queue))
-            exe = self._executions.get(run_id)
-            snapshot = list(exe.events) if exe else []
-        for item in snapshot:
-            queue.put_nowait(item)
-        return queue
+    def _publish_locked(self, exe: ActiveExecution, payload: Dict[str, Any]) -> None:
+        """Append once and wake subscribers. Caller holds the execution lock."""
+        exe.sequence += 1
+        exe.events.append({**payload, "sequence": exe.sequence})
+        for loop, changed in exe.subscribers:
+            try:
+                loop.call_soon_threadsafe(changed.set)
+            except RuntimeError:
+                # A disconnected subscriber's event loop may already be closed.
+                continue
 
-    def unsubscribe(self, run_id: str, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[Dict[str, Any]]) -> None:
-        with self._lock:
-            subs = self._subscribers.get(run_id)
-            if subs:
-                subs.discard((loop, queue))
-                if not subs:
-                    self._subscribers.pop(run_id, None)
+    def events_since(self, exe: ActiveExecution, after: int) -> tuple[List[Dict[str, Any]], str]:
+        with exe.lock:
+            return [event for event in exe.events if event["sequence"] > after], exe.status
+
+    def subscribe(self, exe: ActiveExecution, loop: asyncio.AbstractEventLoop) -> asyncio.Event:
+        changed = asyncio.Event()
+        with exe.lock:
+            exe.subscribers.add((loop, changed))
+        return changed
+
+    def unsubscribe(self, exe: ActiveExecution, loop: asyncio.AbstractEventLoop, changed: asyncio.Event) -> None:
+        with exe.lock:
+            exe.subscribers.discard((loop, changed))
 
     def list_active(self) -> List[Dict[str, Any]]:
         with self._lock:
-            out = []
-            for rid, exe in self._executions.items():
-                if exe.status in ("starting", "running"):
+            executions = list(self._executions.items())
+        out = []
+        for rid, exe in executions:
+            with exe.lock:
+                if exe.status in ("starting", "running", "awaiting_approval", "cancelling"):
                     out.append(
                         {
                             "run_id": rid,
@@ -153,12 +162,11 @@ class ExecutionManager:
                             "started_at": exe.started_at,
                         }
                     )
-            return out
+        return out
 
     def get_events(self, run_id: str) -> List[Dict[str, Any]]:
-        with self._lock:
-            exe = self._executions.get(run_id)
-            return list(exe.events) if exe else []
+        exe = self.get_execution(run_id)
+        return self.events_since(exe, 0)[0] if exe else []
 
     def get_pending_approval(self, run_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -166,7 +174,7 @@ class ExecutionManager:
         if not exe:
             return None
         with exe.lock:
-            if exe.status in TERMINAL_RUN_STATUSES or not exe.pending_approval or exe.pending_approval.resolved:
+            if exe.cancel_event.is_set() or exe.status in TERMINAL_RUN_STATUSES or not exe.pending_approval or exe.pending_approval.resolved:
                 return None
             return exe.pending_approval.to_public_dict()
 
@@ -177,7 +185,7 @@ class ExecutionManager:
             raise LookupError(f"Execution '{run_id}' not found.")
 
         with exe.lock:
-            if exe.status in TERMINAL_RUN_STATUSES:
+            if exe.cancel_event.is_set() or exe.status in TERMINAL_RUN_STATUSES:
                 raise RuntimeError(f"Run '{run_id}' is already {exe.status}; approval decisions are closed.")
             pending = exe.pending_approval
             if not pending or pending.resolved:
@@ -202,35 +210,32 @@ class ExecutionManager:
             exe = self._executions.get(run_id)
         if not exe:
             return False
-        exe.cancel_event.set()
         with exe.lock:
-            exe.status = "cancelled"
+            if exe.status == "cancelling":
+                return True
+            if exe.status in TERMINAL_RUN_STATUSES or not exe.cancel_event.request():
+                return False
+            exe.status = "cancelling"
             if exe.pending_approval and not exe.pending_approval.resolved:
                 exe.pending_approval.resolved = True
                 exe.pending_approval.approved = False
                 exe.pending_approval.decided_at = datetime.now(timezone.utc).isoformat()
                 exe.pending_approval.decision_event.set()
-        self._publish(
-            run_id,
-            {
+            self._publish_locked(exe, {
                 "run_id": run_id,
-                "event_type": "run_cancelled",
-                "stage": "completion",
-                "status": "cancelled",
+                "event_type": "cancellation_requested",
+                "stage": "execution",
+                "status": "cancelling",
                 "message": "Cancellation requested by user.",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-            },
-        )
+            })
         return True
 
     def _make_approval_callback(self, exe: ActiveExecution) -> Callable[[Any, str], bool]:
         """Create a thread-blocking approval callback synced with frontend WebSocket & REST API."""
 
-        def _approval_cb(action_obj: Any, reason: str) -> bool:
+        def _approval_cb(action_obj: Any, reason: str) -> ApprovalDecision:
             rid = exe.run_id or ""
-            if exe.cancel_event.is_set() or exe.status in TERMINAL_RUN_STATUSES:
-                return False
-
             act_raw = getattr(action_obj, "action", "action")
             act_name = act_raw.value if hasattr(act_raw, "value") else str(act_raw)
             tgt = getattr(action_obj, "target", None)
@@ -245,9 +250,6 @@ class ExecutionManager:
                 reason=reason,
             )
 
-            with exe.lock:
-                exe.pending_approval = pending
-
             req_evt = {
                 "run_id": rid,
                 "event_type": "approval_required",
@@ -257,9 +259,11 @@ class ExecutionManager:
                 "timestamp": pending.requested_at,
             }
             with exe.lock:
-                exe.events.append(req_evt)
-            if rid:
-                self._publish(rid, req_evt)
+                if exe.cancel_event.is_set() or exe.status in TERMINAL_RUN_STATUSES:
+                    return ApprovalDecision(False, "cancelled", "Run cancelled while awaiting approval.")
+                exe.pending_approval = pending
+                exe.status = "awaiting_approval"
+                self._publish_locked(exe, req_evt)
 
             deadline = time.monotonic() + self.approval_timeout_seconds
             while not pending.decision_event.wait(timeout=0.2):
@@ -273,47 +277,55 @@ class ExecutionManager:
                     pending.timed_out = not exe.cancel_event.is_set()
                     pending.decided_at = datetime.now(timezone.utc).isoformat()
                 exe.pending_approval = None
-                approved = bool(pending.approved)
+                if exe.status == "awaiting_approval":
+                    exe.status = "running"
+                cancelled = exe.cancel_event.is_set()
+                approved = bool(pending.approved) and not cancelled
                 timed_out = pending.timed_out
                 decided_at = pending.decided_at
+                if cancelled:
+                    status_label = "cancelled"
+                elif timed_out:
+                    status_label = "timed out"
+                else:
+                    status_label = "approved" if approved else "denied"
+                self._publish_locked(exe, {
+                    "run_id": rid,
+                    "event_type": "approval_resolved",
+                    "stage": "approval",
+                    "approval_id": pending.approval_id,
+                    "approved": approved,
+                    "timed_out": timed_out,
+                    "cancelled": cancelled,
+                    "decided_at": decided_at,
+                    "message": f"Approval {status_label} for '{pending.action}' on '{pending.target}'.",
+                    "timestamp": decided_at,
+                })
 
-            status_label = "approved" if approved else ("timed out" if timed_out else "denied")
-            res_evt = {
-                "run_id": rid,
-                "event_type": "approval_resolved",
-                "stage": "approval",
-                "approval_id": pending.approval_id,
-                "approved": approved,
-                "timed_out": timed_out,
-                "decided_at": decided_at,
-                "message": f"Approval {status_label} for '{pending.action}' on '{pending.target}'.",
-                "timestamp": decided_at,
-            }
-            with exe.lock:
-                exe.events.append(res_evt)
-            if rid:
-                self._publish(rid, res_evt)
-
-            return approved
+            return ApprovalDecision(approved, status_label.replace(" ", "_"),
+                                    f"Approval {status_label} for '{pending.action}' on '{pending.target}'.")
 
         return _approval_cb
 
     def start_execution(self, mode: str, runner_fn: Any) -> str:
         """Launch a QA Bot execution in a background thread and return its real run_id."""
-        cancel_event = threading.Event()
+        cancel_event = RunCancellation()
         exe = ActiveExecution(mode=mode, cancel_event=cancel_event)
         approval_cb = self._make_approval_callback(exe)
 
-        def _on_progress(evt: SDKProgressEvent) -> None:
-            rid = evt.run_id
-            if not exe.run_id and rid:
+        def _register_locked(rid: str) -> None:
+            if not exe.run_id:
                 exe.run_id = rid
                 exe.initialized = True
-                exe.status = "running"
+                exe.status = "cancelling" if cancel_event.is_set() else "running"
                 with self._lock:
                     self._executions[rid] = exe
                 exe.ready_event.set()
 
+        def _on_progress(evt: SDKProgressEvent) -> None:
+            rid = evt.run_id
+            if not rid:
+                return
             evt_ts = getattr(evt, "timestamp", None)
             msg = {
                 "run_id": rid,
@@ -326,95 +338,80 @@ class ExecutionManager:
                 "timestamp": evt_ts.isoformat() if evt_ts else datetime.now(timezone.utc).isoformat(),
             }
             with exe.lock:
-                exe.events.append(msg)
-                if len(exe.events) > 500:
-                    exe.events = exe.events[-500:]
-            if rid:
-                self._publish(rid, msg)
+                _register_locked(rid)
+                if evt.event_type not in ("run_completed", "run_failed", "run_cancelled", "run_interrupted"):
+                    self._publish_locked(exe, msg)
+
+        def _finish_locked(status: RunStatus, summary: Optional[str]) -> None:
+            status = cancel_event.finalize(status)
+            exe.status = status.value
+            exe.ended_at = datetime.now(timezone.utc).isoformat()
+            if exe.run_id:
+                self._publish_locked(exe, {
+                    "run_id": exe.run_id,
+                    "event_type": "execution_finished",
+                    "stage": "completion",
+                    "status": exe.status,
+                    "message": "Run cancelled by user or caller." if status == RunStatus.CANCELLED else (
+                        sanitize_text(summary) if summary else f"Run finished with status {exe.status}"
+                    ),
+                    "timestamp": exe.ended_at,
+                })
+            exe.ready_event.set()
 
         def _worker() -> None:
             try:
                 client = self._client()
                 res = runner_fn(client, _on_progress, approval_cb, cancel_event)
-                rid = res.run_id
-                if not exe.run_id:
-                    exe.run_id = rid
-                    exe.initialized = True
-                    with self._lock:
-                        self._executions[rid] = exe
-                    exe.ready_event.set()
-                exe.status = res.status
-                exe.ended_at = datetime.now(timezone.utc).isoformat()
-                self._publish(
-                    rid,
-                    {
-                        "run_id": rid,
-                        "event_type": "execution_finished",
-                        "stage": "completion",
-                        "status": res.status,
-                        "message": sanitize_text(res.summary or f"Run finished with status {res.status}"),
-                        "timestamp": exe.ended_at,
-                    },
-                )
-            except SDKValidationError as exc:
-                exe.error = str(exc)
-                exe.status = "failed"
-                exe.ready_event.set()
+                with exe.lock:
+                    _register_locked(res.run_id)
+                    if res.status not in TERMINAL_RUN_STATUSES:
+                        raise RuntimeError(f"Execution returned a non-terminal status: {res.status}")
+                    _finish_locked(RunStatus(res.status), res.summary)
             except Exception as exc:
-                exe.error = sanitize_text(str(exc))
-                exe.status = "failed"
-                exe.ended_at = datetime.now(timezone.utc).isoformat()
-                exe.ready_event.set()
-                if exe.run_id:
-                    self._publish(
-                        exe.run_id,
-                        {
-                            "run_id": exe.run_id,
-                            "event_type": "run_failed",
-                            "stage": "completion",
-                            "status": "failed",
-                            "message": exe.error,
-                            "timestamp": exe.ended_at,
-                        },
-                    )
+                with exe.lock:
+                    exe.error = sanitize_text(str(exc))
+                    _finish_locked(RunStatus.FAILED, exe.error)
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
 
         # Wait for genuine engine initialization or startup error
         exe.ready_event.wait(timeout=self.startup_timeout_seconds)
-        if exe.error and not exe.initialized:
-            raise ValueError(exe.error)
-        if not exe.initialized or not exe.run_id:
-            cancel_event.set()
-            exe.status = "failed"
-            raise RuntimeError("Execution did not initialize within startup window.")
-        return exe.run_id
+        with exe.lock:
+            if exe.error and not exe.initialized:
+                raise ValueError(exe.error)
+            if not exe.initialized or not exe.run_id:
+                cancel_event.request()
+                raise RuntimeError("Execution did not initialize within startup window.")
+            return exe.run_id
 
     def start_task(self, req: TaskRequest) -> str:
         def _run(client: QABotClient, cb: Any, appr_cb: Any, cancel_ev: threading.Event) -> Any:
-            kwargs: Dict[str, Any] = {
-                "progress_callback": cb,
-                "approval_callback": None if req.approve_consequential else appr_cb,
-            }
-            if "cancel_event" in inspect.signature(client.execute_task).parameters:
-                kwargs["cancel_event"] = cancel_ev
-            return client.execute_task(req, **kwargs)
+            return client.execute_task(
+                req,
+                progress_callback=cb,
+                approval_callback=None if req.approve_consequential else appr_cb,
+                cancel_event=cancel_ev,
+            )
 
         return self.start_execution(mode=f"task_{req.mode}", runner_fn=_run)
 
     def start_scan(self, req: ScanRequest) -> str:
         return self.start_execution(
             mode="autonomous_scan",
-            runner_fn=lambda client, cb, _appr_cb, _cancel_ev: client.scan(req, progress_callback=cb),
+            runner_fn=lambda client, cb, _appr_cb, cancel_ev: client.scan(
+                req, progress_callback=cb, cancel_event=cancel_ev,
+            ),
         )
 
     def start_replay(self, req: WorkflowReplayRequest) -> str:
         return self.start_execution(
             mode="workflow_replay",
-            runner_fn=lambda client, cb, appr_cb, _cancel_ev: client.replay_workflow(
+            runner_fn=lambda client, cb, appr_cb, cancel_ev: client.replay_workflow(
                 req,
                 progress_callback=cb,
                 approval_callback=None if req.approve_consequential else appr_cb,
+                cancel_event=cancel_ev,
             ),
         )

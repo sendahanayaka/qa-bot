@@ -1,6 +1,7 @@
 """Bounded Observe -> Plan -> Act -> Verify agent orchestrator for Task-Guided Testing."""
 
 from datetime import datetime, timezone
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -61,6 +62,29 @@ def _match_nav_element(proposed: ProposedAction, elements: List[Dict[str, Any]])
                 if not tgt.role or str(el.get("role") or "").lower() == tgt.role.lower():
                     return el
     return None
+
+
+def _authenticated(observation: Any) -> bool:
+    """Use visible sign-out controls as evidence of an authenticated session."""
+    return any(
+        element.get("visible") and re.search(r"\b(log\s*out|sign\s*out)\b", " ".join(
+            str(element.get(key) or "") for key in ("text", "accessible_name")
+        ), re.IGNORECASE)
+        for element in observation.elements
+    )
+
+
+def _target_in_observation(action: ProposedAction, observation: Any) -> bool:
+    target = action.target
+    if not target:
+        return True
+    return any(
+        element.get("visible") and (
+            (target.selector and element.get("selector") == target.selector)
+            or (target.text and target.text.lower() in str(element.get("text") or element.get("accessible_name") or "").lower())
+            or (target.role and element.get("role") == target.role and not target.selector and not target.text)
+        ) for element in observation.elements
+    )
 
 
 class TaskGuidedAgent:
@@ -131,7 +155,8 @@ class TaskGuidedAgent:
             return shot_res
         if act == AllowedActionType.WAIT:
             wait_sec = proposed.wait_seconds if proposed.wait_seconds is not None else 1.0
-            time.sleep(wait_sec)
+            if self.cancel_event.wait(wait_sec):
+                raise AICancelledError("Run cancelled by user or caller.")
             return ActionResult(
                 action="wait",
                 dispatched=True,
@@ -211,9 +236,13 @@ class TaskGuidedAgent:
         navigation_attempts: List[Dict[str, Any]] = []
         approvals_log: List[Dict[str, Any]] = []
         duplicate_nav_skips = 0
+        last_observed_url: Optional[str] = None
         started_monotonic = time.monotonic()
 
         try:
+            if self.cancel_event.is_set():
+                self.reporter.start_run(initial_url=url)
+                raise AICancelledError("Run cancelled by user or caller.")
             if getattr(self.engine, "is_connected", False):
                 if url and url != "about:blank":
                     self.engine.navigate(url)
@@ -236,9 +265,12 @@ class TaskGuidedAgent:
                 # 1. OBSERVE (always refresh DOM snapshot; allow brief SPA hydration on step 1 if empty)
                 snapshot = self.engine.get_dom_snapshot(max_elements=80)
                 if step_idx == 1 and not snapshot.elements:
-                    time.sleep(0.4)
+                    if self.cancel_event.wait(0.4):
+                        raise AICancelledError("Run cancelled by user or caller.")
                     snapshot = self.engine.get_dom_snapshot(max_elements=80)
                 obs = sanitize_observation(snapshot)
+                page_changed = last_observed_url is not None and obs.url != last_observed_url
+                last_observed_url = obs.url
                 obs.visited_urls = list(visited_urls)
                 nav_summary: List[Dict[str, Any]] = []
                 for el in obs.elements:
@@ -289,6 +321,26 @@ class TaskGuidedAgent:
                             f"Invalid AI action response (attempt {plan_try}/{plan_attempts}): {sanitize_text(str(exc))}. Replanning..."
                         )
                 assert proposed is not None
+                if proposed.action in (AllowedActionType.CLICK, AllowedActionType.TYPE) and proposed.target:
+                    if _authenticated(obs) and re.search(r"\b(log\s*in|sign\s*in)\b", " ".join(
+                        filter(None, (proposed.target.text, proposed.reasoning))
+                    ), re.IGNORECASE):
+                        history.append({"step": step_idx, "action": "skip_login", "verification": "authenticated",
+                                        "notes": "Visible sign-out control confirms an active session."})
+                        self.reporter.record_recovery("Skipped login because the current page shows an authenticated session.")
+                        continue
+                    if page_changed and obs.elements and not _target_in_observation(proposed, obs):
+                        history.append({"step": step_idx, "action": proposed.action.value,
+                                        "target": proposed.target.describe(), "verification": "target_not_found",
+                                        "notes": "Target absent from current DOM observation; replan from current page."})
+                        self.reporter.record_recovery("Target absent from current DOM; replanning from a fresh observation.")
+                        fail_sig = (proposed.action.value, proposed.target.describe())
+                        repeated_failed_counts[fail_sig] = repeated_failed_counts.get(fail_sig, 0) + 1
+                        if repeated_failed_counts[fail_sig] >= 2:
+                            error_summary = f"Stopped after repeated failed action '{proposed.action.value}' on '{proposed.target.describe()}'."
+                            final_status = RunStatus.FAILED
+                            break
+                        continue
                 target_desc = (
                     proposed.url
                     or (proposed.target.describe() if proposed.target else None)
@@ -310,6 +362,12 @@ class TaskGuidedAgent:
                 if proposed.action == AllowedActionType.FINISH:
                     completion_summary = sanitize_text(proposed.completion_summary or proposed.reasoning)
                     if proposed.goal_completed and agent_verified_steps > 0 and not last_step_failed:
+                        if re.search(r"\b(order|purchase|booking)\b", goal, re.IGNORECASE) and not re.search(
+                            r"\b(success|confirmed|created|placed|thank you)\b", obs.text_preview, re.IGNORECASE
+                        ):
+                            error_summary = "Completion could not be verified from the current page."
+                            final_status = RunStatus.FAILED
+                            break
                         goal_verified = True
                         final_status = RunStatus.COMPLETED
                     elif proposed.goal_completed and last_step_failed:
@@ -357,13 +415,16 @@ class TaskGuidedAgent:
                         terminal_tag="APPROVAL",
                     )
                     approved = False
+                    decision_status = "denied"
                     if self.approval_callback is not None:
-                        approved = bool(self.approval_callback(proposed, cons_reason))
+                        decision = self.approval_callback(proposed, cons_reason)
+                        approved = bool(decision)
+                        decision_status = getattr(decision, "status", "approved" if approved else "denied")
                     dec_ts = datetime.now(timezone.utc).isoformat()
                     self.reporter.emit_event(
                         EventType.APPROVAL_RESOLVED,
-                        f"Approval {'granted' if approved else 'denied'} for '{proposed.action.value}' on '{sanitize_text(target_desc)}'.",
-                        payload={"action": proposed.action.value, "target": sanitize_text(target_desc), "approved": approved},
+                        f"Approval {decision_status.replace('_', ' ')} for '{proposed.action.value}' on '{sanitize_text(target_desc)}'.",
+                        payload={"action": proposed.action.value, "target": sanitize_text(target_desc), "approved": approved, "decision": decision_status},
                         terminal_tag="APPROVAL",
                     )
                     current_approval_entry = {
@@ -372,15 +433,16 @@ class TaskGuidedAgent:
                         "target": sanitize_text(target_desc),
                         "reason": sanitize_text(cons_reason),
                         "approved": approved,
+                        "decision": decision_status,
+                        "timed_out": decision_status == "timed_out",
                         "requested_at": req_ts,
                         "decided_at": dec_ts,
                         "executed": False,
                     }
                     approvals_log.append(current_approval_entry)
                     if not approved:
-                        error_summary = f"Consequential action '{proposed.action.value}' refused ({cons_reason})."
-                        self._record_policy_refusal(proposed.action.value, target_desc, error_summary, obs.url)
-                        final_status = RunStatus.FAILED
+                        error_summary = f"Approval {decision_status.replace('_', ' ')} for '{proposed.action.value}' on '{sanitize_text(target_desc)}'."
+                        final_status = RunStatus.TIMED_OUT if decision_status == "timed_out" else RunStatus.INTERRUPTED
                         break
 
                 # 5b. GUARDRAILS: Prevent cross-domain or duplicate-destination navigation loops on CLICK
@@ -477,9 +539,13 @@ class TaskGuidedAgent:
                             f"Refreshing observation and retrying non-consequential action '{proposed.action.value}' (attempt {attempt}/{attempts})."
                         )
                         try:
-                            self.engine.get_dom_snapshot(max_elements=60)
+                            fresh_obs = sanitize_observation(self.engine.get_dom_snapshot(max_elements=80))
                         except Exception:
-                            pass
+                            break
+                        if fresh_obs.url != obs.url:
+                            history.append({"step": step_idx, "action": proposed.action.value,
+                                            "verification": "page_changed", "notes": "Replan on the new page."})
+                            break
                         # If stale CSS selector failed to find target, fall back to semantic text/role locator
                         if (
                             res is not None
@@ -491,12 +557,17 @@ class TaskGuidedAgent:
                             action_to_run = action_to_run.model_copy(
                                 update={"target": action_to_run.target.model_copy(update={"selector": None})}
                             )
+                        if fresh_obs.elements and action_to_run.target and not _target_in_observation(action_to_run, fresh_obs):
+                            break
+                    if self.cancel_event.is_set():
+                        raise AICancelledError("Run cancelled by user or caller.")
                     res = self._execute_browser_action(action_to_run)
                     if res.verification_status != VerificationStatus.FAILED:
                         break
 
                 steps_executed += 1
-                assert res is not None
+                if res is None:
+                    continue
                 if current_approval_entry is not None:
                     current_approval_entry["executed"] = bool(res.executed)
                 if res.verification_status == VerificationStatus.VERIFIED:
@@ -570,6 +641,10 @@ class TaskGuidedAgent:
             final_status = RunStatus.FAILED
             error_summary = sanitize_text(str(exc))
         finally:
+            final_status = self.reporter.resolve_final_status(final_status)
+            if final_status == RunStatus.CANCELLED:
+                goal_verified = False
+                completion_summary = "Run cancelled by user or caller."
             if hasattr(self.reporter.record, "model_extra") and isinstance(self.reporter.record.model_extra, dict):
                 self.reporter.record.model_extra["navigation_attempts"] = navigation_attempts
                 self.reporter.record.model_extra["visited_urls"] = visited_urls

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Layout } from './components/Layout'
 import { AnalyticsPage } from './pages/AnalyticsPage'
 import { HistoryPage } from './pages/HistoryPage'
@@ -11,10 +11,17 @@ import { SettingsPage } from './pages/SettingsPage'
 import type { PageId } from './types/qa'
 
 export const App: React.FC = () => {
-  const [activePage, setActivePage] = useState<PageId>('overview')
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+  const [selectedRunId, setSelectedRunId] = useState(() => new URLSearchParams(window.location.search).get('liveRun'))
+  const [activePage, setActivePage] = useState<PageId>(() => selectedRunId ? 'live' : 'overview')
   const [overviewRefresh, setOverviewRefresh] = useState(0)
   const [overviewLoading, setOverviewLoading] = useState(false)
+
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (activePage === 'live' && selectedRunId) url.searchParams.set('liveRun', selectedRunId)
+    else url.searchParams.delete('liveRun')
+    if (url.href !== window.location.href) window.history.replaceState(window.history.state, '', url)
+  }, [activePage, selectedRunId])
 
   const handleSelectRun = (runId: string, targetPage: PageId = 'reports') => {
     setSelectedRunId(runId)

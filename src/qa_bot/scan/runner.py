@@ -102,7 +102,7 @@ class ScanTestExecutor:
             return shot
         if act == AllowedActionType.WAIT:
             sec = step.wait_seconds if step.wait_seconds is not None else 0.5
-            time.sleep(min(sec, 5.0))
+            self.cancel_event.wait(min(sec, 5.0))
             return ActionResult(
                 action="wait",
                 dispatched=True,
@@ -189,6 +189,8 @@ class ScanTestExecutor:
                     continue
 
             # Validate source page URL and any navigate step URLs before executing
+            if self.cancel_event.is_set():
+                continue
             src_ok, src_reason = validate_crawl_target(
                 tc.source_page_url,
                 start_url=self.start_url,
@@ -242,9 +244,9 @@ class ScanTestExecutor:
                 if nav_res.verification_status == VerificationStatus.FAILED:
                     nav_ok = False
                     err_txt = nav_res.error_message or nav_res.verification_notes
-                    if nav_res.failure_category == FailureCategory.BROWSER_ENGINE_FAILURE or not getattr(
+                    if not self.cancel_event.is_set() and (nav_res.failure_category == FailureCategory.BROWSER_ENGINE_FAILURE or not getattr(
                         self.engine, "is_connected", True
-                    ):
+                    )):
                         if not self.engine.recover_session(timeout=min(5.0, remaining_s)):
                             self.fatal_error = err_txt
                     results.append(
@@ -286,6 +288,8 @@ class ScanTestExecutor:
                 max_attempts = 1 if (needs_approval or is_consequential_action(step)[0]) else 2
                 res: Optional[ActionResult] = None
                 for attempt in range(1, max_attempts + 1):
+                    if self.cancel_event.is_set():
+                        break
                     if attempt > 1:
                         self.reporter.record_recovery(f"Retrying step '{step.action.value}' in test '{tc.test_id}'.")
                     try:
@@ -300,6 +304,8 @@ class ScanTestExecutor:
                             error_message=str(exc),
                             failure_category=FailureCategory.BROWSER_ENGINE_FAILURE,
                         )
+                    if self.cancel_event.is_set():
+                        break
                     if res.failure_category == FailureCategory.BROWSER_ENGINE_FAILURE or not getattr(
                         self.engine, "is_connected", True
                     ):
@@ -310,6 +316,10 @@ class ScanTestExecutor:
                     if res.verification_status != VerificationStatus.FAILED:
                         break
 
+                if self.cancel_event.is_set():
+                    final_ver = VerificationStatus.NOT_VERIFIED
+                    evidence_notes.append("Test cancelled before all steps finished.")
+                    break
                 assert res is not None
                 final_ver = res.verification_status
                 evidence_notes.append(sanitize_text(res.verification_notes))
@@ -412,7 +422,10 @@ class AutonomousScanOrchestrator:
         ai_status_msg = "AI test generation not run."
 
         try:
-            self.engine.start(initial_url="about:blank")
+            if self.cancel_event.is_set():
+                self.reporter.start_run(initial_url=norm_start)
+            else:
+                self.engine.start(initial_url="about:blank")
             scanner = WebsiteScanner(
                 engine=self.engine,
                 reporter=self.reporter,
@@ -510,6 +523,12 @@ class AutonomousScanOrchestrator:
             final_status = RunStatus.FAILED
             error_summary = sanitize_text(str(exc))
         finally:
+            if self.cancel_event.is_set():
+                final_status = RunStatus.CANCELLED
+            final_status = self.reporter.resolve_final_status(final_status)
+            if final_status == RunStatus.CANCELLED:
+                stop_reason = ScanStopReason.USER_CANCELLED
+                error_summary = "Scan cancelled by user."
             summary_payload = ScanSummary(
                 run_id=self.reporter.run_id,
                 status=final_status,

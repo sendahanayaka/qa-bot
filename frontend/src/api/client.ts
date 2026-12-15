@@ -63,6 +63,7 @@ export const api = {
     max_pages?: number
     max_depth?: number
     max_steps?: number
+    timeout_seconds?: number
     allow_local?: boolean
     use_ai?: boolean
     approve_consequential?: boolean
@@ -158,8 +159,10 @@ export const api = {
     }),
 }
 
-export function getRunWebSocketUrl(runId: string): string {
+export function getRunWebSocketUrl(runId: string, after = 0): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const tokenParam = apiToken ? `?token=${encodeURIComponent(apiToken)}` : ''
-  return `${proto}//${window.location.host}/ws/runs/${encodeURIComponent(runId)}${tokenParam}`
+  const url = new URL(`${proto}//${window.location.host}/ws/runs/${encodeURIComponent(runId)}`)
+  if (apiToken) url.searchParams.set('token', apiToken)
+  if (after > 0) url.searchParams.set('after', String(after))
+  return url.href
 }

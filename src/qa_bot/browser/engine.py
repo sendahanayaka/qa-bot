@@ -263,6 +263,8 @@ class BrowserEngine:
         """Launch a new QA Bot-managed Chrome/Edge instance and connect via CDP."""
         if self.reporter:
             self.reporter.start_run(initial_url=initial_url if initial_url != "about:blank" else None)
+            if self.reporter.cancel_event and self.reporter.cancel_event.is_set():
+                raise BrowserError("Browser startup cancelled by user or caller.")
 
         options = BrowserLaunchOptions(
             channel=self.config.channel,
@@ -288,7 +290,8 @@ class BrowserEngine:
                 headless=self.config.headless,
             )
 
-        if initial_url and initial_url != "about:blank":
+        cancelled = self.reporter and self.reporter.cancel_event and self.reporter.cancel_event.is_set()
+        if initial_url and initial_url != "about:blank" and not cancelled:
             self.navigate(initial_url)
         return self._session_info
 
@@ -2359,7 +2362,8 @@ class BrowserEngine:
             return
 
         try:
-            if self.reporter and self.is_session_healthy and self.auto_screenshots and run_status != RunStatus.FAILED:
+            if (self.reporter and self.is_session_healthy and self.auto_screenshots
+                    and run_status not in (RunStatus.CANCELLED, RunStatus.FAILED)):
                 self._try_auto_screenshot("final_state")
 
             if self._client is not None:

@@ -15,6 +15,7 @@ from qa_bot.paths.manager import AppPaths
 from qa_bot.sdk.models import RunExecutionResponse, SDKProgressEvent, TaskRequest
 from qa_bot.web.app import create_app
 from qa_bot.web.manager import ActiveExecution, ExecutionManager
+from qa_bot.web.manager import ApprovalDecision
 
 
 def _make_consequential_action() -> ProposedAction:
@@ -34,7 +35,7 @@ def test_interactive_approval_approve_deny_timeout_and_duplicates(tmp_path: Path
 
     executed_flag = {"count": 0}
 
-    def _fake_execute_task(self, req: TaskRequest, *, progress_callback=None, approval_callback=None):
+    def _fake_execute_task(self, req: TaskRequest, *, progress_callback=None, approval_callback=None, cancel_event=None):
         rid = "browser_appr_01"
         if progress_callback:
             progress_callback(SDKProgressEvent(run_id=rid, stage="initialization", event_type="run_started", message="Started"))
@@ -96,6 +97,7 @@ def test_interactive_approval_approve_deny_timeout_and_duplicates(tmp_path: Path
             break
         time.sleep(0.05)
     assert executed_flag["count"] == 1
+    assert manager.get_events(rid)[-1]["status"] == "completed"
 
     # 7. Completed run rejects approval decision (409)
     comp_res = client.post(
@@ -115,7 +117,7 @@ def test_interactive_approval_deny_never_executes_and_timeout_denies(tmp_path: P
 
     executed_flag = {"count": 0}
 
-    def _fake_execute_task(self, req: TaskRequest, *, progress_callback=None, approval_callback=None):
+    def _fake_execute_task(self, req: TaskRequest, *, progress_callback=None, approval_callback=None, cancel_event=None):
         rid = f"browser_appr_dt_{time.monotonic_ns()}"
         if progress_callback:
             progress_callback(SDKProgressEvent(run_id=rid, stage="initialization", event_type="run_started", message="Started"))
@@ -150,6 +152,7 @@ def test_interactive_approval_deny_never_executes_and_timeout_denies(tmp_path: P
             break
         time.sleep(0.03)
     assert executed_flag["count"] == 0
+    assert manager.get_events(r1)[-1]["status"] == "failed"
 
     # 4. Timeout safely denies
     r2 = client.post(
@@ -162,8 +165,9 @@ def test_interactive_approval_deny_never_executes_and_timeout_denies(tmp_path: P
         time.sleep(0.05)
     assert executed_flag["count"] == 0
     assert any(e.get("event_type") == "approval_resolved" and e.get("timed_out") is True for e in manager.get_events(r2))
+    assert manager.get_events(r2)[-1]["status"] == "failed"
 
-    # 13. Explicit pre-approval (approve_consequential=True) passes without pausing
+    # Explicit pre-approval (approve_consequential=True) passes without pausing.
     r3 = client.post(
         "/api/runs/start",
         json={"mode": "guided", "url": "https://example.com", "goal": "Send", "approve_consequential": True},
@@ -173,3 +177,43 @@ def test_interactive_approval_deny_never_executes_and_timeout_denies(tmp_path: P
             break
         time.sleep(0.03)
     assert executed_flag["count"] == 1
+
+
+def test_approval_callback_preserves_decision_and_timeout_reason(tmp_path: Path):
+    manager = ExecutionManager(paths=AppPaths(base_dir=tmp_path / "data"), approval_timeout_seconds=1)
+    from qa_bot.core.cancellation import RunCancellation
+    exe = ActiveExecution(mode="task_browser", cancel_event=RunCancellation())
+    exe.run_id = "approval_decision_test"
+    exe.status = "running"
+    callback = manager._make_approval_callback(exe)
+    result = []
+    worker = threading.Thread(target=lambda: result.append(callback(_make_consequential_action(), "Sensitive action")))
+    worker.start()
+    try:
+        for _ in range(50):
+            with exe.lock:
+                pending = exe.pending_approval
+            if pending:
+                break
+            time.sleep(0.01)
+        assert pending is not None
+        assert exe.status == "awaiting_approval"
+        with exe.lock:
+            pending.resolved = True
+            pending.approved = True
+            pending.decided_at = "2026-12-15T00:00:00Z"
+            pending.decision_event.set()
+    finally:
+        worker.join(timeout=3)
+    assert isinstance(result[0], ApprovalDecision)
+    assert result[0].status == "approved"
+    assert bool(result[0]) is True
+    assert exe.status == "running"
+
+    result.clear()
+    worker = threading.Thread(target=lambda: result.append(callback(_make_consequential_action(), "Sensitive action")))
+    worker.start()
+    worker.join(timeout=3)
+    assert result[0].status == "timed_out"
+    assert bool(result[0]) is False
+

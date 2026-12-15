@@ -287,3 +287,9 @@ Or build the static frontend (`npm run build` in `frontend/`) and serve it direc
 ```powershell
 qa-bot web serve --static-dir frontend/dist
 ```
+
+### Live execution and cancellation
+
+- **Cancel Run** is available from the live run and its approval dialog. The dashboard shows `cancelling` while the worker stops. Pending approvals close immediately. An operation already in progress can finish or reach its timeout before the worker writes the final `cancelled` result to history and reports.
+- Refreshing the live page reopens the selected run and retrieves any pending approval. WebSocket reconnects resume from the last event received. The backend keeps up to 500 live events per run in memory and signals when earlier events have expired. Completed results remain available in history after a backend restart. Active workers and their live event buffers belong to the running backend process.
+- WebSocket clients can pass `after=<last sequence>` to `/ws/runs/<run ID>`. The stream sends `event_history_gap` if part of the requested history has expired and `execution_finished` with the final status when the worker exits.

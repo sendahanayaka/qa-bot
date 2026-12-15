@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from qa_bot.ai.exceptions import AIError
+from qa_bot.ai.exceptions import AICancelledError, AIError
 from qa_bot.ai.guardrails import _INJECTION_PATTERN
 from qa_bot.ai.provider import AIProvider, _strip_json_fences
 from qa_bot.config.settings import SafetyConfig
@@ -281,6 +281,8 @@ class DesktopTaskAgent:
         last_selection_uncertain = False
 
         try:
+            if self.cancel_event.is_set():
+                raise AICancelledError("Desktop task cancelled by user or caller.")
             win_info = self.desktop_engine.select_window(title=window_title, handle=window_handle)
             active_title = win_info.title
             active_handle = win_info.handle
@@ -333,7 +335,11 @@ class DesktopTaskAgent:
                             "Fix the JSON action using ONLY actual controls from <untrusted_desktop_content>, "
                             "or return action='finish' with goal_completed=false if no valid control exists."
                         )
+                    if self.cancel_event.is_set():
+                        raise AICancelledError("Desktop task cancelled by user or caller.")
                     raw_reply = self.provider.complete_json(_DESKTOP_SYSTEM_PROMPT, prompt)
+                    if self.cancel_event.is_set():
+                        raise AICancelledError("Desktop task cancelled by user or caller.")
                     try:
                         parsed = json.loads(_strip_json_fences(raw_reply))
                         proposed = DesktopProposedAction.model_validate(parsed)
@@ -416,6 +422,8 @@ class DesktopTaskAgent:
                 )
                 if consequential and self.safety.require_approval:
                     approved = bool(self.approval_callback(proposed, target_txt)) if self.approval_callback else False
+                    if self.cancel_event.is_set():
+                        raise AICancelledError("Desktop task cancelled by user or caller.")
                     if not approved:
                         final_status = RunStatus.FAILED
                         summary_msg = f"Consequential desktop action '{proposed.action.value}' denied by user approval policy."
@@ -424,7 +432,8 @@ class DesktopTaskAgent:
 
                 if proposed.action == DesktopActionType.WAIT:
                     sec = min(proposed.wait_seconds or 1.0, 10.0)
-                    time.sleep(sec)
+                    if self.cancel_event.wait(sec):
+                        raise AICancelledError("Desktop task cancelled by user or caller.")
                     steps_executed += 1
                     history.append({"step": step_num, "action": "wait", "status": "verified"})
                     continue
@@ -434,6 +443,8 @@ class DesktopTaskAgent:
                     tgt.window_title = active_title
                     tgt.window_handle = active_handle
 
+                if self.cancel_event.is_set():
+                    raise AICancelledError("Desktop task cancelled by user or caller.")
                 res: DesktopActionResult = self.router.execute_desktop_action(
                     action=proposed.action.value,
                     target=tgt,
@@ -483,6 +494,9 @@ class DesktopTaskAgent:
                 final_status = RunStatus.COMPLETED if goal_achieved else RunStatus.FAILED
                 if not summary_msg:
                     summary_msg = f"Reached step limit ({step_budget}) without finish."
+        except AICancelledError as exc:
+            final_status = RunStatus.INTERRUPTED
+            summary_msg = str(exc)
         except AIError as exc:
             final_status = RunStatus.FAILED
             summary_msg = str(exc)
@@ -490,6 +504,10 @@ class DesktopTaskAgent:
             final_status = RunStatus.FAILED
             summary_msg = sanitize_text(str(exc))
         finally:
+            final_status = self.reporter.resolve_final_status(final_status)
+            if final_status == RunStatus.CANCELLED:
+                goal_achieved = False
+                summary_msg = "Desktop task cancelled by user or caller."
             report_paths = self.reporter.finalize(
                 status=final_status,
                 final_url=window_title or (f"hwnd:{window_handle}" if window_handle else "desktop"),

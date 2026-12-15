@@ -23,14 +23,14 @@ def test_unified_start_routes_browser_scan_and_desktop_correctly(tmp_path: Path,
     recorded_tasks: List[Dict[str, Any]] = []
     recorded_scans: List[ScanRequest] = []
 
-    def _fake_execute_task(self, req: TaskRequest, *, progress_callback=None, approval_callback=None):
+    def _fake_execute_task(self, req: TaskRequest, *, progress_callback=None, approval_callback=None, cancel_event=None):
         rid = f"{req.mode}_{len(recorded_tasks) + 1}"
         recorded_tasks.append({"request": req, "has_approval_cb": approval_callback is not None})
         if progress_callback:
             progress_callback(SDKProgressEvent(run_id=rid, stage="initialization", event_type="run_started", message="Started"))
         return RunExecutionResponse(run_id=rid, mode=f"task_{req.mode}", status=RunStatus.COMPLETED.value)
 
-    def _fake_scan(self, req: ScanRequest, *, progress_callback=None):
+    def _fake_scan(self, req: ScanRequest, *, progress_callback=None, cancel_event=None):
         rid = f"scan_{len(recorded_scans) + 1}"
         recorded_scans.append(req)
         if progress_callback:
@@ -106,7 +106,7 @@ def test_unified_start_routes_browser_scan_and_desktop_correctly(tmp_path: Path,
 
 
 def test_desktop_startup_backends_slow_resolution_errors_timeout_and_cancel(tmp_path: Path, monkeypatch) -> None:
-    import time
+    import threading
     from qa_bot.desktop.agent import DesktopTaskResult
     from qa_bot.desktop.models import WindowInfo
     from qa_bot.web.manager import ExecutionManager
@@ -119,16 +119,18 @@ def test_desktop_startup_backends_slow_resolution_errors_timeout_and_cancel(tmp_
     manager: ExecutionManager = app.state.execution_manager
     client = TestClient(app)
 
-    observed_backends: List[str] = []
+    selected = {backend: threading.Event() for backend in ("uia", "win32")}
+    release_selection = {backend: threading.Event() for backend in selected}
     monkeypatch.setattr("qa_bot.sdk.client.check_windows_support", lambda require_pywinauto=True: None)
     monkeypatch.setattr("qa_bot.web.manager.load_config", lambda: (cfg, {}))
 
     def _slow_select(self, title=None, handle=None):
-        observed_backends.append(self.config.backend)
-        time.sleep(1.2)
+        selected[self.config.backend].set()
+        assert release_selection[self.config.backend].wait(15)
         return WindowInfo(handle=1234, title="Calculator", visible=True)
 
     def _fake_agent_run(self, *, goal, window_title=None, window_handle=None, max_steps=None, timeout_seconds=None):
+        self.reporter.finalize(status=RunStatus.COMPLETED)
         return DesktopTaskResult(
             run_id=self.reporter.run_id,
             status=RunStatus.COMPLETED,
@@ -141,45 +143,27 @@ def test_desktop_startup_backends_slow_resolution_errors_timeout_and_cancel(tmp_
     monkeypatch.setattr("qa_bot.desktop.engine.WindowsDesktopEngine.select_window", _slow_select)
     monkeypatch.setattr("qa_bot.desktop.agent.DesktopTaskAgent.run", _fake_agent_run)
 
-    # 1 & 2. UIA backend initializes immediately (even with startup_timeout=1.0 < select_window sleep 1.2!)
-    manager.startup_timeout_seconds = 1.0
-    res_uia = client.post(
-        "/api/runs/start",
-        json={
-            "testing_type": "desktop",
-            "mode": "desktop",
-            "application": "Open Windows Calculator",
-            "goal": "Add 1+1",
-            "desktop_backend": "uia",
-        },
-    )
-    assert res_uia.status_code == 200
-    rid_uia = res_uia.json()["run_id"]
-    assert rid_uia.startswith("desktop_")
-    for _ in range(30):
-        if manager.is_terminal(rid_uia):
-            break
-        time.sleep(0.05)
-    assert "uia" in observed_backends
-
-    # 3. Win32 Classic backend reaches WindowsDesktopEngine
-    res_win32 = client.post(
-        "/api/runs/start",
-        json={
-            "testing_type": "desktop",
-            "mode": "desktop",
-            "application": "Notepad",
-            "goal": "Type hello",
-            "desktop_backend": "win32",
-        },
-    )
-    assert res_win32.status_code == 200
-    rid_win32 = res_win32.json()["run_id"]
-    for _ in range(30):
-        if manager.is_terminal(rid_win32):
-            break
-        time.sleep(0.05)
-    assert "win32" in observed_backends
+    # Both backends return a run ID before their window selection finishes.
+    manager.startup_timeout_seconds = 10
+    for backend in selected:
+        try:
+            response = client.post("/api/runs/start", json={
+                "testing_type": "desktop", "mode": "desktop", "application": "Fixture",
+                "goal": "Check the fixture", "desktop_backend": backend,
+            })
+            assert response.status_code == 200, response.text
+            run_id = response.json()["run_id"]
+            assert run_id.startswith("desktop_")
+            assert selected[backend].wait(5)
+            assert not manager.is_terminal(run_id)
+        finally:
+            release_selection[backend].set()
+        with client.websocket_connect(f"/ws/runs/{run_id}") as ws:
+            while True:
+                event = ws.receive_json()
+                if event["event_type"] == "execution_finished":
+                    assert event["status"] == "completed"
+                    break
 
     # 4. Desktop startup exception (missing API key) surfaces real error instead of timeout
     cfg_no_key = QABotConfig(data_dir=str(paths.base_dir))
@@ -201,11 +185,11 @@ def test_desktop_startup_backends_slow_resolution_errors_timeout_and_cancel(tmp_
     # 5. True startup timeout when worker never initializes sets cancel_event and raises cleanly
     monkeypatch.setattr("qa_bot.web.manager.load_config", lambda: (cfg, {}))
     manager.startup_timeout_seconds = 0.2
-    cancel_seen = {"set": False}
+    cancel_seen = threading.Event()
 
     def _hung_worker(_c, _cb, _appr, cancel_ev):
-        time.sleep(0.6)
-        cancel_seen["set"] = cancel_ev.is_set()
+        if cancel_ev.wait(5):
+            cancel_seen.set()
         return RunExecutionResponse(run_id="never", mode="task_desktop", status="failed")
 
     try:
@@ -213,8 +197,7 @@ def test_desktop_startup_backends_slow_resolution_errors_timeout_and_cancel(tmp_
         assert False, "Expected startup timeout RuntimeError"
     except RuntimeError as exc:
         assert "startup window" in str(exc)
-    time.sleep(0.5)
-    assert cancel_seen["set"] is True
+    assert cancel_seen.wait(5)
 
 
 def test_desktop_dynamic_start_app_discovery_and_launch(tmp_path: Path, monkeypatch) -> None:
