@@ -804,3 +804,198 @@ def test_desktop_engine_auto_captures_and_registers_step_screenshots(tmp_path, m
     assert len(rep_off.record.steps) == 1
     assert rep_off.record.steps[0].screenshot_references == []
     assert rep_off.record.screenshots == []
+
+
+def test_desktop_click_detects_new_window_and_async_disappearance(tmp_path) -> None:
+    """click() verifies state change when a new window opens or clicked control disappears asynchronously."""
+    from types import SimpleNamespace
+    from qa_bot.desktop.engine import WindowsDesktopEngine
+
+    paths = AppPaths(base_dir=tmp_path)
+    paths.ensure_directories()
+    eng = WindowsDesktopEngine(paths=paths, auto_screenshots=False)
+
+    fake_ctrl = SimpleNamespace(click_input=MagicMock())
+    ctrl_model = DesktopControl(control_type="ListItem", name="Blank workbook", visible=True, enabled=True)
+    win_info = WindowInfo(handle=100, title="App Home", visible=True, enabled=True)
+
+    eng._resolve_single_control = lambda **_kw: (fake_ctrl, ctrl_model, win_info)  # type: ignore[method-assign]
+
+    # Case 1: New top-level window opens after click -> VERIFIED and active window updated
+    win_calls = {"n": 0}
+
+    def fake_list_windows(visible_only=True):
+        win_calls["n"] += 1
+        if win_calls["n"] == 1:
+            return [win_info]
+        return [win_info, WindowInfo(handle=200, title="Book1 - App", visible=True, enabled=True)]
+
+    eng.list_windows = fake_list_windows  # type: ignore[method-assign]
+    eng.inspect_window = lambda **_kw: DesktopSnapshot(window=win_info, controls=[ctrl_model])  # type: ignore[method-assign]
+
+    res = eng.click(DesktopTargetSpec(name="Blank workbook", control_type="ListItem", window_title="App Home"))
+    assert res.verification_status == VerificationStatus.VERIFIED
+    assert res.window_handle == 200
+    assert res.window_title == "Book1 - App"
+    assert eng._active_window_handle == 200
+
+    # Case 2: Target disappears after a brief async delay (settle poll) -> VERIFIED
+    snap_calls = {"n": 0}
+
+    def fake_inspect(**_kw):
+        snap_calls["n"] += 1
+        if snap_calls["n"] <= 2:
+            return DesktopSnapshot(window=win_info, controls=[ctrl_model])
+        return DesktopSnapshot(
+            window=WindowInfo(handle=100, title="App Home", visible=True, enabled=True),
+            controls=[DesktopControl(control_type="Document", name="Sheet1", visible=True, enabled=True)],
+        )
+
+    eng.list_windows = lambda visible_only=True: [win_info]  # type: ignore[method-assign]
+    eng.inspect_window = fake_inspect  # type: ignore[method-assign]
+    res2 = eng.click(DesktopTargetSpec(name="Blank workbook", control_type="ListItem", window_handle=100))
+    assert res2.verification_status == VerificationStatus.VERIFIED
+
+
+def test_resolve_single_control_relaxes_control_type_after_ui_refresh(tmp_path) -> None:
+    """If a control's control_type changes after a UI transition, _resolve_single_control locates it by name."""
+    from types import SimpleNamespace
+    from qa_bot.desktop.engine import WindowsDesktopEngine
+
+    class _Ctrl:
+        def __init__(self, name: str, ctrl_type: str, handle: int):
+            self._name = name
+            self.handle = handle
+            self.element_info = SimpleNamespace(
+                control_type=ctrl_type, name=name, automation_id=None, class_name="C",
+                framework_id="UIA", process_id=1, is_keyboard_focusable=True, handle=handle,
+            )
+
+        def children(self):
+            return []
+
+        def window_text(self):
+            return self._name
+
+        def friendly_class_name(self):
+            return self.element_info.control_type
+
+        def is_visible(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def has_keyboard_focus(self):
+            return False
+
+        def rectangle(self):
+            return SimpleNamespace(left=0, top=0, right=50, bottom=20)
+
+    root = _Ctrl("Win", "Window", 1)
+    updated_btn = _Ctrl("Blank workbook", "Button", 2)
+    root.children = lambda: [updated_btn]  # type: ignore[method-assign]
+
+    paths = AppPaths(base_dir=tmp_path)
+    paths.ensure_directories()
+    eng = WindowsDesktopEngine(paths=paths, auto_screenshots=False)
+    eng._resolve_window_wrapper = lambda **_kw: (  # type: ignore[method-assign]
+        root,
+        WindowInfo(handle=1, title="Win", visible=True, enabled=True),
+    )
+
+    _, found, _ = eng._resolve_single_control(name="Blank workbook", control_type="ListItem", window_title="Win")
+    assert found.name == "Blank workbook"
+    assert found.control_type == "Button"
+
+
+def test_agent_confirms_uncertain_click_prevents_duplicate_click_and_reports_stale_failure(tmp_path) -> None:
+    """Agent confirms async state change after UNCERTAIN click, skips duplicate click, and fails cleanly if unrecoverable."""
+    paths = AppPaths(base_dir=tmp_path)
+    paths.ensure_directories()
+    rep = RunReporter(paths=paths, emit_terminal=False)
+
+    blank_item = DesktopControl(control_type="ListItem", name="Blank workbook", visible=True, enabled=True)
+    sheet_edit = DesktopControl(control_type="Edit", name="Formula Bar", automation_id="FormulaBar", value="", visible=True, enabled=True)
+
+    fake_desktop = MagicMock(spec=DesktopEngineInterface)
+    fake_desktop.select_window.return_value = WindowInfo(handle=100, title="App")
+    # Step 1: Backstage shows Blank workbook; Step 2: Workbook opened (Blank workbook gone, Formula Bar visible)
+    fake_desktop.inspect_window.side_effect = [
+        DesktopSnapshot(window=WindowInfo(handle=100, title="App"), controls=[blank_item]),
+        DesktopSnapshot(window=WindowInfo(handle=200, title="Book1 - App"), controls=[sheet_edit]),
+        DesktopSnapshot(window=WindowInfo(handle=200, title="Book1 - App"), controls=[sheet_edit.model_copy(update={"value": "hi"})]),
+    ]
+    fake_desktop.click.return_value = DesktopActionResult(
+        action="click",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=True,
+        executed=True,
+        window_title="App",
+        window_handle=100,
+        control=blank_item,
+        verification_status=VerificationStatus.UNCERTAIN,
+        verification_notes="click dispatched, no immediate change.",
+    )
+    fake_desktop.type_text.return_value = DesktopActionResult(
+        action="type",
+        engine=EngineType.WINDOWS_DESKTOP,
+        target_method="semantic_uia",
+        dispatched=True,
+        executed=True,
+        window_title="Book1 - App",
+        window_handle=200,
+        control=sheet_edit.model_copy(update={"value": "hi"}),
+        verification_status=VerificationStatus.VERIFIED,
+        verification_notes="Typed 'hi'.",
+    )
+
+    approvals = []
+    provider = MagicMock(spec=OpenRouterProvider)
+    # LLM proposes Blank workbook on step 1 (UNCERTAIN), then tries Blank workbook AGAIN on step 2 (must be skipped without approval/click!),
+    # then types 'hi' into Formula Bar on step 3.
+    provider.complete_json.side_effect = [
+        json.dumps({"action": "click", "reasoning": "Select Blank workbook", "is_consequential": True, "target": {"name": "Blank workbook", "control_type": "ListItem"}}),
+        json.dumps({"action": "click", "reasoning": "Retry Blank workbook", "is_consequential": True, "target": {"name": "Blank workbook", "control_type": "ListItem"}}),
+        json.dumps({"action": "type", "reasoning": "Type hi", "target": {"name": "Formula Bar", "automation_id": "FormulaBar", "control_type": "Edit"}, "input_text": "hi"}),
+    ]
+
+    agent = DesktopTaskAgent(
+        desktop_engine=fake_desktop,
+        router=HybridEngineRouter(desktop_engine=fake_desktop, reporter=rep),
+        provider=provider,
+        safety=SafetyConfig(max_steps_per_run=6, require_approval=True),
+        reporter=rep,
+        approval_callback=lambda act, tgt: approvals.append((act.action.value, tgt)) or True,
+    )
+    res = agent.run(goal="Type 'hi' into Formula Bar", window_title="App")
+    assert res.status == RunStatus.COMPLETED
+    assert res.goal_achieved is True
+    # Blank workbook was clicked ONLY ONCE and approval was NEVER requested a second time
+    assert fake_desktop.click.call_count == 1
+    assert len(approvals) == 1
+
+    # Unrecoverable missing target in refreshed UIA tree fails cleanly with clear recovery error
+    rep_fail = RunReporter(paths=paths, emit_terminal=False)
+    fake_fail = MagicMock(spec=DesktopEngineInterface)
+    fake_fail.select_window.return_value = WindowInfo(handle=100, title="App")
+    fake_fail.inspect_window.return_value = DesktopSnapshot(
+        window=WindowInfo(handle=100, title="App"),
+        controls=[sheet_edit],
+    )
+    provider_fail = MagicMock(spec=OpenRouterProvider)
+    provider_fail.complete_json.return_value = json.dumps(
+        {"action": "click", "reasoning": "Click missing item", "target": {"name": "NonExistent", "control_type": "ListItem"}}
+    )
+    agent_fail = DesktopTaskAgent(
+        desktop_engine=fake_fail,
+        router=HybridEngineRouter(desktop_engine=fake_fail, reporter=rep_fail),
+        provider=provider_fail,
+        safety=SafetyConfig(max_steps_per_run=5, require_approval=False),
+        reporter=rep_fail,
+    )
+    res_fail = agent_fail.run(goal="Click NonExistent", window_title="App")
+    assert res_fail.status == RunStatus.FAILED
+    assert "could not be located after refreshing uia tree" in res_fail.summary.lower()
+    assert fake_fail.click.call_count == 0

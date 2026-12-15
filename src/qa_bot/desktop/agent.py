@@ -278,6 +278,8 @@ class DesktopTaskAgent:
         expected_goal_text = _extract_expected_text_from_goal(goal)
         verified_type_keys: set[tuple[str, str]] = set()
         repeated_action_counts: Dict[tuple[str, str, str, str], int] = {}
+        pending_uncertain_click: Optional[Dict[str, Any]] = None
+        stale_miss_counts: Dict[str, int] = {}
         last_selection_uncertain = False
 
         try:
@@ -298,6 +300,33 @@ class DesktopTaskAgent:
                     break
 
                 obs = self._observe(active_title, active_handle)
+                if pending_uncertain_click is not None:
+                    cur_sig = [
+                        (c.get("control_type"), c.get("name"), c.get("value"))
+                        for c in obs.get("controls", [])[:40]
+                    ]
+                    target_still_there = _find_matching_observed_control(
+                        obs.get("controls", []), pending_uncertain_click["target"]
+                    ) is not None
+                    if (
+                        obs.get("window", {}).get("title") != pending_uncertain_click["window_title"]
+                        or cur_sig != pending_uncertain_click["control_sig"]
+                        or not target_still_there
+                    ):
+                        confirm_msg = (
+                            f"Previous click on '{pending_uncertain_click['target_txt']}' confirmed: "
+                            "UI state changed in refreshed observation."
+                        )
+                        if history and history[-1].get("verification") == VerificationStatus.UNCERTAIN.value:
+                            history[-1]["verification"] = VerificationStatus.VERIFIED.value
+                            history[-1]["notes"] = f"{history[-1].get('notes', '')} ({confirm_msg})".strip()
+                        self.reporter.emit_event(
+                            EventType.ACTION_VERIFIED,
+                            confirm_msg,
+                            terminal_tag="VERIFIED",
+                        )
+                        repeated_action_counts.pop(pending_uncertain_click["action_sig"], None)
+                    pending_uncertain_click = None
 
                 # Explicit goal-completion check before proposing any new action
                 if expected_goal_text:
@@ -413,6 +442,38 @@ class DesktopTaskAgent:
                     )
                     self.reporter.record_warning(summary_msg)
                     break
+
+                if (
+                    proposed.action in (DesktopActionType.CLICK, DesktopActionType.DOUBLE_CLICK)
+                    and proposed.target
+                    and proposed.target.has_semantic_locator()
+                    and not proposed.target.has_ocr_locator()
+                    and not proposed.target.has_coordinate_locator()
+                    and obs.get("controls")
+                    and _find_matching_observed_control(obs.get("controls", []), proposed.target) is None
+                ):
+                    miss_n = stale_miss_counts.get(target_txt, 0) + 1
+                    stale_miss_counts[target_txt] = miss_n
+                    miss_msg = (
+                        f"Target '{target_txt}' is no longer present in refreshed UIA tree; "
+                        "skipping duplicate/stale click."
+                    )
+                    self.reporter.record_warning(miss_msg)
+                    history.append(
+                        {
+                            "step": step_num,
+                            "action": proposed.action.value,
+                            "target": target_txt,
+                            "verification": "target_not_found",
+                            "notes": miss_msg,
+                        }
+                    )
+                    if miss_n >= 2 or prev_count >= 1:
+                        final_status = RunStatus.FAILED
+                        summary_msg = f"Target '{target_txt}' could not be located after refreshing UIA tree."
+                        break
+                    continue
+
                 repeated_action_counts[action_sig] = prev_count + 1
 
                 # Consequential check
@@ -456,6 +517,26 @@ class DesktopTaskAgent:
                     is_consequential=consequential,
                 )
                 steps_executed += 1
+                if res.window_handle:
+                    active_handle = res.window_handle
+                if res.window_title:
+                    active_title = res.window_title
+                if (
+                    proposed.action in (DesktopActionType.CLICK, DesktopActionType.DOUBLE_CLICK)
+                    and res.executed
+                    and res.verification_status == VerificationStatus.UNCERTAIN
+                    and proposed.target is not None
+                ):
+                    pending_uncertain_click = {
+                        "target": proposed.target,
+                        "target_txt": target_txt,
+                        "action_sig": action_sig,
+                        "window_title": obs.get("window", {}).get("title"),
+                        "control_sig": [
+                            (c.get("control_type"), c.get("name"), c.get("value"))
+                            for c in obs.get("controls", [])[:40]
+                        ],
+                    }
                 observed_val = res.control.value if res.control else None
                 history.append(
                     {

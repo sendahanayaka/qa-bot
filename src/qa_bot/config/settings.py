@@ -16,6 +16,9 @@ class BrowserConfig(BaseModel):
     cdp_port: int = Field(default=0, description="Remote debugging port (0 = dynamically allocate free port)")
     startup_timeout_seconds: int = Field(default=15, description="Timeout in seconds for browser launch and CDP readiness")
     default_timeout_seconds: int = Field(default=30, description="Default timeout for browser operations")
+    action_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0, description="Per-action timeout in seconds")
+    navigation_timeout_seconds: float = Field(default=20.0, ge=2.0, le=180.0, description="Per-navigation timeout in seconds")
+    recovery_timeout_seconds: float = Field(default=8.0, ge=1.0, le=60.0, description="Timeout in seconds for a single element/DOM recovery attempt")
 
 
 class DesktopConfig(BaseModel):
@@ -63,6 +66,12 @@ class SafetyConfig(BaseModel):
     )
     max_steps_per_run: int = Field(default=50, description="Safety bound on maximum steps allowed in a single run")
     timeout_seconds: int = Field(default=600, description="Maximum execution timeout in seconds")
+    min_remaining_time_for_recovery_seconds: float = Field(
+        default=12.0,
+        ge=0.0,
+        le=120.0,
+        description="Minimum remaining execution time (seconds) required to attempt recovery or replanning",
+    )
     allowed_domains: List[str] = Field(
         default_factory=list,
         description="Allowlist of allowed domains for browser navigation (empty means all allowed)",

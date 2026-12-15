@@ -125,9 +125,34 @@ function __qaInspectElement(el) {
         if (node.id) {
             return '#' + CSS.escape(node.id);
         }
+        const tagName = node.tagName.toLowerCase();
+        const attrCandidates = ['data-testid', 'data-test', 'data-qa', 'name', 'aria-label', 'placeholder'];
+        for (const attrName of attrCandidates) {
+            const val = node.getAttribute && node.getAttribute(attrName);
+            if (val && val.length <= 80 && !/[\r\n"\\]/.test(val)) {
+                const cand = tagName + '[' + attrName + '="' + val + '"]';
+                try {
+                    if (document.querySelectorAll(cand).length === 1) {
+                        return cand;
+                    }
+                } catch (e) {}
+            }
+        }
+        if (tagName === 'a') {
+            const hrefVal = node.getAttribute && node.getAttribute('href');
+            if (hrefVal && hrefVal.length <= 100 && !/[\r\n"\\]/.test(hrefVal)) {
+                const hrefCand = 'a[href="' + hrefVal + '"]';
+                try {
+                    if (document.querySelectorAll(hrefCand).length === 1) {
+                        return hrefCand;
+                    }
+                } catch (e) {}
+            }
+        }
         const parts = [];
         let cur = node;
-        while (cur && cur.nodeType === 1 && cur.tagName.toLowerCase() !== 'html') {
+        let depth = 0;
+        while (cur && cur.nodeType === 1 && cur.tagName.toLowerCase() !== 'html' && depth < 5) {
             let part = cur.tagName.toLowerCase();
             if (cur.id) {
                 parts.unshift('#' + CSS.escape(cur.id));
@@ -141,15 +166,60 @@ function __qaInspectElement(el) {
             }
             if (nth > 1) part += ':nth-of-type(' + nth + ')';
             parts.unshift(part);
+            const joined = parts.join(' > ');
+            try {
+                if (depth >= 1 && document.querySelectorAll(joined).length === 1) {
+                    return joined;
+                }
+            } catch (e) {}
             cur = cur.parentElement;
+            depth++;
         }
         return parts.join(' > ');
     }
 
     const rawText = (el.innerText || el.textContent || el.value || '').trim().replace(/\s+/g, ' ');
     const imgAlt = el.querySelector && el.querySelector('img[alt]') ? (el.querySelector('img[alt]').getAttribute('alt') || '') : '';
+    let ariaLabelledText = '';
+    if (attrs['aria-labelledby']) {
+        ariaLabelledText = attrs['aria-labelledby']
+            .split(/\s+/)
+            .map(id => {
+                const ref = document.getElementById(id);
+                return ref ? (ref.innerText || ref.textContent || '').trim() : '';
+            })
+            .filter(Boolean)
+            .join(' ');
+    }
+    let labelText = '';
+    if (editable) {
+        if (el.labels && el.labels.length > 0) {
+            labelText = Array.from(el.labels).map(l => (l.innerText || l.textContent || '').trim()).filter(Boolean).join(' ');
+        } else if (el.id) {
+            const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+            if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim();
+        }
+        if (!labelText && el.closest) {
+            const parentLbl = el.closest('label');
+            if (parentLbl) labelText = (parentLbl.innerText || parentLbl.textContent || '').trim();
+        }
+        if (!labelText && el.parentElement) {
+            let wrap = el.parentElement;
+            for (let up = 0; up < 2 && wrap && !labelText; up++) {
+                const editablesInWrap = wrap.querySelectorAll('input, textarea, select');
+                if (editablesInWrap.length === 1) {
+                    const lbl = wrap.querySelector('label');
+                    if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim();
+                }
+                wrap = wrap.parentElement;
+            }
+        }
+    }
     const accessibleName = (
         attrs['aria-label'] ||
+        ariaLabelledText ||
+        labelText ||
+        attrs['placeholder'] ||
         attrs['title'] ||
         rawText ||
         imgAlt ||
@@ -1067,7 +1137,7 @@ class BrowserEngine:
                 failure_category=FailureCategory.BROWSER_ENGINE_FAILURE,
             )
 
-        effective_timeout = timeout or float(self.config.default_timeout_seconds)
+        effective_timeout = timeout or float(self.config.navigation_timeout_seconds or self.config.default_timeout_seconds)
         before_state = self._try_get_page_state(timeout=min(effective_timeout, 3.0))
         before_url = before_state.get("url") or self._last_url
 
@@ -1225,7 +1295,7 @@ class BrowserEngine:
             const candidates = Array.from(document.querySelectorAll(
                 'nav a, nav button, [role="navigation"] a, [role="navigation"] button, ' +
                 '[role="menuitem"], [role="tab"], [data-href], [data-to], [to], ' +
-                'a, button, input, select, textarea, [role], [onclick], h1, h2, h3, label'
+                'a, button, input, select, textarea, [role], [onclick], h1, h2, h3'
             ));
             const seen = new Set();
             const elements = [];
@@ -1331,19 +1401,23 @@ class BrowserEngine:
                 }}
 
                 if (criteria.text) {{
-                    const needle = criteria.text.toLowerCase();
+                    const needle = criteria.text.toLowerCase().trim();
+                    const cleanNeedle = needle.replace(/[\\s*:]+$/g, '').trim();
+                    const compactNeedle = cleanNeedle.replace(/[\\s_-]+/g, '');
                     const hay = (info.text || '').toLowerCase();
                     const accName = (info.accessible_name || '').toLowerCase();
                     const titleAttr = (info.attributes.title || '').toLowerCase();
                     const placeholder = (info.attributes.placeholder || '').toLowerCase();
                     const ariaLabel = (info.attributes['aria-label'] || '').toLowerCase();
-                    if (
-                        !hay.includes(needle) &&
-                        !accName.includes(needle) &&
-                        !titleAttr.includes(needle) &&
-                        !placeholder.includes(needle) &&
-                        !ariaLabel.includes(needle)
-                    ) {{
+                    const nameAttr = (info.attributes.name || '').toLowerCase();
+                    const idAttr = (info.attributes.id || '').toLowerCase();
+                    const fields = [hay, accName, titleAttr, placeholder, ariaLabel, nameAttr, idAttr];
+                    const matchedText = fields.some(f => f && (
+                        f.includes(needle) ||
+                        (cleanNeedle && f.includes(cleanNeedle)) ||
+                        (compactNeedle && compactNeedle.length >= 3 && f.replace(/[\\s_-]+/g, '').includes(compactNeedle))
+                    ));
+                    if (!matchedText) {{
                         continue;
                     }}
                 }}
@@ -1402,6 +1476,8 @@ class BrowserEngine:
                 failure_category=FailureCategory.TARGET_NOT_FOUND,
             )
 
+        matches: List[ElementInfo] = []
+        last_browser_err: Optional[BrowserError] = None
         try:
             matches = self.find_elements(
                 selector=selector,
@@ -1412,11 +1488,29 @@ class BrowserEngine:
                 frame_id=frame_id,
             )
         except BrowserError as exc:
+            last_browser_err = exc
+
+        # If a structural/stale CSS selector failed or matched nothing, fall back to semantic locators
+        if not matches and selector and any([text, role, attributes]):
+            try:
+                matches = self.find_elements(
+                    selector=None,
+                    text=text,
+                    role=role,
+                    attributes=attributes,
+                    include_hidden=True,
+                    frame_id=frame_id,
+                )
+                last_browser_err = None
+            except BrowserError as exc:
+                last_browser_err = exc
+
+        if last_browser_err is not None and not matches:
             return None, ActionResult(
                 action=action_name,
                 verification_status=VerificationStatus.FAILED,
-                verification_notes=str(exc),
-                error_message=str(exc),
+                verification_notes=str(last_browser_err),
+                error_message=str(last_browser_err),
                 failure_category=FailureCategory.TARGET_NOT_FOUND,
             )
 
@@ -1758,6 +1852,7 @@ class BrowserEngine:
                             el.focus();
                             if ('value' in el) el.value = '';
                             else if (el.isContentEditable) el.innerText = '';
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                         }}
                     }})()""",
                     frame_id=target.frame_id,
@@ -1778,18 +1873,18 @@ class BrowserEngine:
                 failure_category=FailureCategory.CLICK_INPUT_FAILED,
             )
 
-        # Verify read-back value
+        # Verify read-back value (fall back to activeElement if selector was dynamic)
         observed_val = None
-        if target.selector:
-            sel_json = json.dumps(target.selector)
-            observed_val = self._evaluate_in_frame(
-                f"""(() => {{
-                    const el = document.querySelector({sel_json});
-                    if (!el) return null;
-                    return ('value' in el) ? el.value : (el.innerText || '');
-                }})()""",
-                frame_id=target.frame_id,
-            )
+        sel_json = json.dumps(target.selector) if target.selector else "null"
+        observed_val = self._evaluate_in_frame(
+            f"""(() => {{
+                const sel = {sel_json};
+                const el = (sel ? document.querySelector(sel) : null) || document.activeElement;
+                if (!el) return null;
+                return ('value' in el) ? el.value : (el.innerText || '');
+            }})()""",
+            frame_id=target.frame_id,
+        )
 
         after_state = self._get_page_state()
         if observed_val is not None and (

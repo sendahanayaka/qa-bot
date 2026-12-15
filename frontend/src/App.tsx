@@ -1,14 +1,15 @@
-import React, { useEffect, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
 import { Layout } from './components/Layout'
-import { AnalyticsPage } from './pages/AnalyticsPage'
-import { HistoryPage } from './pages/HistoryPage'
 import { LiveExecutionPage } from './pages/LiveExecutionPage'
-import { NewTestPage } from './pages/NewTestPage'
 import { OverviewPage } from './pages/OverviewPage'
-import { ReportsPage } from './pages/ReportsPage'
-import { ScreenshotsPage } from './pages/ScreenshotsPage'
-import { SettingsPage } from './pages/SettingsPage'
 import type { PageId } from './types/qa'
+
+const NewTestPage = lazy(() => import('./pages/NewTestPage').then((m) => ({ default: m.NewTestPage })))
+const HistoryPage = lazy(() => import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage })))
+const ScreenshotsPage = lazy(() => import('./pages/ScreenshotsPage').then((m) => ({ default: m.ScreenshotsPage })))
+const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })))
+const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage').then((m) => ({ default: m.AnalyticsPage })))
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })))
 
 export const App: React.FC = () => {
   const [selectedRunId, setSelectedRunId] = useState(() => new URLSearchParams(window.location.search).get('liveRun'))
@@ -49,9 +50,6 @@ export const App: React.FC = () => {
           onLoadingChange={setOverviewLoading}
         />
       )}
-      {activePage === 'new-test' && (
-        <NewTestPage onStarted={handleExecutionStarted} onNavigate={setActivePage} />
-      )}
       {activePage === 'live' && (
         <LiveExecutionPage
           runId={selectedRunId}
@@ -59,15 +57,20 @@ export const App: React.FC = () => {
           onSelectRun={handleSelectRun}
         />
       )}
-      {activePage === 'history' && <HistoryPage onSelectRun={handleSelectRun} />}
-      {activePage === 'screenshots' && (
-        <ScreenshotsPage initialRunId={selectedRunId} onSelectRun={handleSelectRun} />
-      )}
-      {activePage === 'reports' && (
-        <ReportsPage runId={selectedRunId} onSelectRun={handleSelectRun} />
-      )}
-      {activePage === 'analytics' && <AnalyticsPage />}
-      {activePage === 'settings' && <SettingsPage />}
+      <Suspense fallback={<div className="p-6 text-sm text-slate-500">Loading page...</div>}>
+        {activePage === 'new-test' && (
+          <NewTestPage onStarted={handleExecutionStarted} onNavigate={setActivePage} />
+        )}
+        {activePage === 'history' && <HistoryPage onSelectRun={handleSelectRun} />}
+        {activePage === 'screenshots' && (
+          <ScreenshotsPage initialRunId={selectedRunId} onSelectRun={handleSelectRun} />
+        )}
+        {activePage === 'reports' && (
+          <ReportsPage runId={selectedRunId} onSelectRun={handleSelectRun} />
+        )}
+        {activePage === 'analytics' && <AnalyticsPage />}
+        {activePage === 'settings' && <SettingsPage />}
+      </Suspense>
     </Layout>
   )
 }

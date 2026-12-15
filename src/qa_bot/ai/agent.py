@@ -11,6 +11,7 @@ from qa_bot.ai.exceptions import (
     AICancelledError,
     AIError,
     AIResponseError,
+    AITimeoutError,
     SafetyPolicyError,
 )
 from qa_bot.ai.guardrails import (
@@ -74,17 +75,139 @@ def _authenticated(observation: Any) -> bool:
     )
 
 
+def _remaining_budget_seconds(started_monotonic: float, effective_timeout: float) -> float:
+    return max(0.0, float(effective_timeout) - (time.monotonic() - started_monotonic))
+
+
+def _recover_target_from_observation(
+    proposed: ProposedAction,
+    fresh_obs: Any,
+    invalid_selectors: set[str],
+) -> Optional[ProposedAction]:
+    """Lightweight DOM-based target recovery without an extra LLM planning call."""
+    tgt = proposed.target
+    if not tgt or not getattr(fresh_obs, "elements", None):
+        return None
+
+    needles: List[str] = []
+    if tgt.text:
+        needles.append(tgt.text.strip().lower())
+    for attr_key in ("placeholder", "aria-label", "name", "title", "data-testid", "id"):
+        val = (tgt.attributes or {}).get(attr_key)
+        if val:
+            needles.append(str(val).strip().lower())
+    if not needles and proposed.reasoning:
+        for m in re.findall(r"['\"]([^'\"]{2,60})['\"]", proposed.reasoning):
+            needles.append(m.strip().lower())
+
+    want_role = (tgt.role or "").strip().lower()
+    want_editable = proposed.action == AllowedActionType.TYPE
+    best_el: Optional[Dict[str, Any]] = None
+    best_score = 0
+
+    for el in fresh_obs.elements:
+        if not el.get("visible"):
+            continue
+        if want_editable and not el.get("editable"):
+            continue
+        el_role = str(el.get("role") or "").strip().lower()
+        if want_role and el_role and el_role != want_role:
+            continue
+
+        attrs = el.get("attributes") or {}
+        candidates = [
+            str(el.get("accessible_name") or "").strip().lower(),
+            str(el.get("text") or "").strip().lower(),
+            str(attrs.get("placeholder") or "").strip().lower(),
+            str(attrs.get("aria-label") or "").strip().lower(),
+            str(attrs.get("name") or "").strip().lower(),
+            str(attrs.get("id") or "").strip().lower(),
+            str(attrs.get("title") or "").strip().lower(),
+        ]
+        score = 0
+        for raw_needle in needles:
+            if not raw_needle:
+                continue
+            clean_needle = re.sub(r"[\s*:]+$", "", raw_needle).strip()
+            compact_needle = re.sub(r"[\s_-]+", "", clean_needle)
+            if any(c == raw_needle or (clean_needle and re.sub(r"[\s*:]+$", "", c).strip() == clean_needle) for c in candidates if c):
+                score = max(score, 10)
+            elif any(
+                raw_needle in c
+                or c in raw_needle
+                or (clean_needle and (clean_needle in c or c in clean_needle))
+                or (compact_needle and len(compact_needle) >= 3 and compact_needle in re.sub(r"[\s_-]+", "", c))
+                for c in candidates
+                if c
+            ):
+                score = max(score, 5)
+        if score == 0 and want_role and el_role == want_role and not needles:
+            score = 3
+        if score > best_score:
+            best_score = score
+            best_el = el
+
+    if not best_el:
+        return None
+
+    el_attrs = best_el.get("attributes") or {}
+    new_text = (
+        best_el.get("accessible_name")
+        or best_el.get("text")
+        or el_attrs.get("placeholder")
+        or el_attrs.get("aria-label")
+        or tgt.text
+    )
+    new_attrs: Dict[str, str] = {}
+    for k in ("data-testid", "name", "placeholder", "aria-label"):
+        if el_attrs.get(k):
+            new_attrs[k] = str(el_attrs[k])
+    has_semantic = bool(new_text or best_el.get("role") or tgt.role or new_attrs)
+    new_sel = None if has_semantic else best_el.get("selector")
+    if new_sel in invalid_selectors:
+        new_sel = None
+
+    updated_target = tgt.model_copy(
+        update={
+            "selector": new_sel,
+            "text": str(new_text)[:200] if new_text else tgt.text,
+            "role": best_el.get("role") or tgt.role,
+            "attributes": new_attrs or tgt.attributes,
+        }
+    )
+    return proposed.model_copy(update={"target": updated_target})
+
+
 def _target_in_observation(action: ProposedAction, observation: Any) -> bool:
     target = action.target
     if not target:
         return True
-    return any(
-        element.get("visible") and (
-            (target.selector and element.get("selector") == target.selector)
-            or (target.text and target.text.lower() in str(element.get("text") or element.get("accessible_name") or "").lower())
-            or (target.role and element.get("role") == target.role and not target.selector and not target.text)
-        ) for element in observation.elements
-    )
+    clean_text = re.sub(r"[\s*:]+$", "", (target.text or "").strip().lower()).strip()
+    compact_text = re.sub(r"[\s_-]+", "", clean_text)
+    for element in observation.elements:
+        if not element.get("visible"):
+            continue
+        if target.selector and element.get("selector") == target.selector:
+            return True
+        if clean_text:
+            attrs = element.get("attributes") or {}
+            fields = [
+                str(element.get("text") or "").lower(),
+                str(element.get("accessible_name") or "").lower(),
+                str(attrs.get("placeholder") or "").lower(),
+                str(attrs.get("aria-label") or "").lower(),
+                str(attrs.get("name") or "").lower(),
+                str(attrs.get("id") or "").lower(),
+            ]
+            if any(
+                clean_text in f or (compact_text and len(compact_text) >= 3 and compact_text in re.sub(r"[\s_-]+", "", f))
+                for f in fields
+                if f
+            ):
+                return True
+        if target.role and element.get("role") == target.role and not target.selector and not target.text:
+            return True
+    return False
 
 
 class TaskGuidedAgent:
@@ -238,6 +361,15 @@ class TaskGuidedAgent:
         duplicate_nav_skips = 0
         last_observed_url: Optional[str] = None
         started_monotonic = time.monotonic()
+        browser_cfg = getattr(self.engine, "config", None)
+        raw_nav_timeout = getattr(browser_cfg, "navigation_timeout_seconds", 20.0)
+        nav_timeout = float(raw_nav_timeout) if isinstance(raw_nav_timeout, (int, float)) else 20.0
+        raw_min_rec = getattr(self.safety, "min_remaining_time_for_recovery_seconds", 12.0)
+        min_recovery_budget = float(raw_min_rec) if isinstance(raw_min_rec, (int, float)) else 12.0
+        invalid_selectors: set[str] = set()
+        total_retries = 0
+        total_recovery_duration_ms = 0.0
+        timeout_reason: Optional[str] = None
 
         try:
             if self.cancel_event.is_set():
@@ -245,7 +377,10 @@ class TaskGuidedAgent:
                 raise AICancelledError("Run cancelled by user or caller.")
             if getattr(self.engine, "is_connected", False):
                 if url and url != "about:blank":
-                    self.engine.navigate(url)
+                    try:
+                        self.engine.navigate(url, timeout=min(nav_timeout, max(1.0, float(effective_timeout))))
+                    except TypeError:
+                        self.engine.navigate(url)
             else:
                 self.engine.start(initial_url=url)
             # Initial navigation counts as verified if it succeeded
@@ -256,18 +391,27 @@ class TaskGuidedAgent:
                 if self.cancel_event.is_set():
                     raise AICancelledError("Run cancelled by user or caller.")
 
-                if (time.monotonic() - started_monotonic) >= effective_timeout:
+                remaining = _remaining_budget_seconds(started_monotonic, effective_timeout)
+                if remaining <= 0:
+                    timeout_reason = f"Execution budget of {effective_timeout}s exhausted before step {step_idx}."
                     error_summary = f"Run exceeded timeout limit of {effective_timeout}s."
-                    self.reporter.record_warning(error_summary)
+                    self.reporter.record_warning(timeout_reason)
                     final_status = RunStatus.TIMED_OUT
                     break
 
-                # 1. OBSERVE (always refresh DOM snapshot; allow brief SPA hydration on step 1 if empty)
-                snapshot = self.engine.get_dom_snapshot(max_elements=80)
-                if step_idx == 1 and not snapshot.elements:
-                    if self.cancel_event.wait(0.4):
+                # 1. OBSERVE (always refresh DOM snapshot; allow brief SPA/form hydration if loading or empty)
+                snapshot = self.engine.get_dom_snapshot(max_elements=100)
+                settle_tries = 0
+                while settle_tries < 4 and (
+                    getattr(snapshot, "ready_state", "complete") == "loading"
+                    or ((step_idx == 1 or last_observed_url is not None) and not snapshot.elements)
+                ):
+                    if _remaining_budget_seconds(started_monotonic, effective_timeout) <= 1.0:
+                        break
+                    if self.cancel_event.wait(0.25):
                         raise AICancelledError("Run cancelled by user or caller.")
-                    snapshot = self.engine.get_dom_snapshot(max_elements=80)
+                    snapshot = self.engine.get_dom_snapshot(max_elements=100)
+                    settle_tries += 1
                 obs = sanitize_observation(snapshot)
                 page_changed = last_observed_url is not None and obs.url != last_observed_url
                 last_observed_url = obs.url
@@ -309,6 +453,24 @@ class TaskGuidedAgent:
                 proposed: Optional[ProposedAction] = None
                 plan_attempts = 1 + self.max_retries_per_step
                 for plan_try in range(1, plan_attempts + 1):
+                    remaining_plan = _remaining_budget_seconds(started_monotonic, effective_timeout)
+                    if remaining_plan <= 0:
+                        timeout_reason = f"Execution budget of {effective_timeout}s exhausted during planning at step {step_idx}."
+                        error_summary = timeout_reason
+                        final_status = RunStatus.TIMED_OUT
+                        break
+                    if plan_try > 1 and remaining_plan < min_recovery_budget:
+                        timeout_reason = (
+                            f"Skipped replanning at step {step_idx}: remaining budget ({remaining_plan:.1f}s) "
+                            f"below recovery threshold ({min_recovery_budget:.1f}s)."
+                        )
+                        self.reporter.record_warning(timeout_reason)
+                        error_summary = timeout_reason
+                        final_status = RunStatus.TIMED_OUT
+                        break
+                    orig_provider_timeout = getattr(self.provider, "timeout_seconds", None)
+                    if isinstance(orig_provider_timeout, (int, float)) and orig_provider_timeout > 0:
+                        self.provider.timeout_seconds = max(1.0, min(float(orig_provider_timeout), remaining_plan))
                     try:
                         proposed = self.provider.propose_next_action(
                             obs, goal, history, cancel_event=self.cancel_event
@@ -320,6 +482,11 @@ class TaskGuidedAgent:
                         self.reporter.record_recovery(
                             f"Invalid AI action response (attempt {plan_try}/{plan_attempts}): {sanitize_text(str(exc))}. Replanning..."
                         )
+                    finally:
+                        if orig_provider_timeout is not None:
+                            self.provider.timeout_seconds = orig_provider_timeout
+                if final_status == RunStatus.TIMED_OUT:
+                    break
                 assert proposed is not None
                 if proposed.action in (AllowedActionType.CLICK, AllowedActionType.TYPE) and proposed.target:
                     if _authenticated(obs) and re.search(r"\b(log\s*in|sign\s*in)\b", " ".join(
@@ -531,41 +698,108 @@ class TaskGuidedAgent:
                 attempts = 1 if consequential else (1 + self.max_retries_per_step)
                 res: Optional[ActionResult] = None
                 action_to_run = proposed
+                if (
+                    action_to_run.target
+                    and action_to_run.target.selector
+                    and action_to_run.target.selector in invalid_selectors
+                ):
+                    recovered = _recover_target_from_observation(action_to_run, obs, invalid_selectors)
+                    if recovered is not None:
+                        action_to_run = recovered
+                    else:
+                        action_to_run = action_to_run.model_copy(
+                            update={"target": action_to_run.target.model_copy(update={"selector": None})}
+                        )
+                action_t0 = time.monotonic()
+                step_retries = 0
+                step_recovery_ms = 0.0
                 for attempt in range(1, attempts + 1):
                     if self.cancel_event.is_set():
                         raise AICancelledError("Run cancelled by user or caller.")
                     if attempt > 1:
+                        remaining_rec = _remaining_budget_seconds(started_monotonic, effective_timeout)
+                        if remaining_rec <= 0 or remaining_rec < min_recovery_budget:
+                            skip_rec_msg = (
+                                f"Skipped recovery for '{target_desc}': remaining budget ({remaining_rec:.1f}s) "
+                                f"below recovery threshold ({min_recovery_budget:.1f}s)."
+                            )
+                            self.reporter.record_warning(skip_rec_msg)
+                            if remaining_rec <= 0:
+                                timeout_reason = skip_rec_msg
+                                error_summary = skip_rec_msg
+                                final_status = RunStatus.TIMED_OUT
+                            break
+                        rec_t0 = time.monotonic()
+                        step_retries += 1
+                        total_retries += 1
                         self.reporter.record_recovery(
-                            f"Refreshing observation and retrying non-consequential action '{proposed.action.value}' (attempt {attempt}/{attempts})."
+                            f"Refreshing observation and attempting DOM recovery for '{proposed.action.value}' (attempt {attempt}/{attempts})."
                         )
+                        if res is not None and res.failure_category == FailureCategory.TARGET_NOT_FOUND:
+                            if self.cancel_event.wait(0.25):
+                                raise AICancelledError("Run cancelled by user or caller.")
                         try:
-                            fresh_obs = sanitize_observation(self.engine.get_dom_snapshot(max_elements=80))
+                            fresh_obs = sanitize_observation(self.engine.get_dom_snapshot(max_elements=100))
                         except Exception:
+                            step_recovery_ms += round((time.monotonic() - rec_t0) * 1000.0, 2)
                             break
                         if fresh_obs.url != obs.url:
+                            step_recovery_ms += round((time.monotonic() - rec_t0) * 1000.0, 2)
                             history.append({"step": step_idx, "action": proposed.action.value,
                                             "verification": "page_changed", "notes": "Replan on the new page."})
                             break
-                        # If stale CSS selector failed to find target, fall back to semantic text/role locator
-                        if (
-                            res is not None
-                            and res.failure_category == FailureCategory.TARGET_NOT_FOUND
-                            and action_to_run.target
-                            and action_to_run.target.selector
-                            and (action_to_run.target.text or action_to_run.target.role)
-                        ):
-                            action_to_run = action_to_run.model_copy(
-                                update={"target": action_to_run.target.model_copy(update={"selector": None})}
+                        if res is not None and res.failure_category == FailureCategory.TARGET_NOT_FOUND:
+                            if action_to_run.target and action_to_run.target.selector:
+                                invalid_selectors.add(action_to_run.target.selector)
+                            recovered_action = _recover_target_from_observation(
+                                action_to_run, fresh_obs, invalid_selectors
                             )
+                            if recovered_action is not None:
+                                action_to_run = recovered_action
+                            elif (
+                                action_to_run.target
+                                and action_to_run.target.selector
+                                and (action_to_run.target.text or action_to_run.target.role or action_to_run.target.attributes)
+                            ):
+                                action_to_run = action_to_run.model_copy(
+                                    update={"target": action_to_run.target.model_copy(update={"selector": None})}
+                                )
+                            else:
+                                step_recovery_ms += round((time.monotonic() - rec_t0) * 1000.0, 2)
+                                break
                         if fresh_obs.elements and action_to_run.target and not _target_in_observation(action_to_run, fresh_obs):
+                            step_recovery_ms += round((time.monotonic() - rec_t0) * 1000.0, 2)
                             break
+                        step_recovery_ms += round((time.monotonic() - rec_t0) * 1000.0, 2)
                     if self.cancel_event.is_set():
                         raise AICancelledError("Run cancelled by user or caller.")
                     res = self._execute_browser_action(action_to_run)
+                    if (
+                        res.verification_status == VerificationStatus.FAILED
+                        and res.failure_category == FailureCategory.TARGET_NOT_FOUND
+                        and action_to_run.target
+                        and action_to_run.target.selector
+                    ):
+                        invalid_selectors.add(action_to_run.target.selector)
                     if res.verification_status != VerificationStatus.FAILED:
                         break
-
+                total_recovery_duration_ms += step_recovery_ms
+                action_duration_ms = round((time.monotonic() - action_t0) * 1000.0, 2)
+                self.reporter.emit_event(
+                    EventType.LOG_EMITTED,
+                    f"Step {step_idx} completed in {action_duration_ms:.0f}ms (retries={step_retries}, recovery={step_recovery_ms:.0f}ms).",
+                    payload={
+                        "step_idx": step_idx,
+                        "action_duration_ms": action_duration_ms,
+                        "retry_count": step_retries,
+                        "recovery_duration_ms": step_recovery_ms,
+                        "remaining_budget_s": round(_remaining_budget_seconds(started_monotonic, effective_timeout), 2),
+                    },
+                    terminal_tag="TIMING",
+                )
                 steps_executed += 1
+                if final_status == RunStatus.TIMED_OUT:
+                    break
                 if res is None:
                     continue
                 if current_approval_entry is not None:
@@ -634,6 +868,14 @@ class TaskGuidedAgent:
         except (KeyboardInterrupt, AICancelledError) as exc:
             final_status = RunStatus.INTERRUPTED
             error_summary = str(exc) or "Interrupted by user."
+        except AITimeoutError as exc:
+            remaining_on_err = _remaining_budget_seconds(started_monotonic, effective_timeout)
+            if remaining_on_err <= 1.0:
+                final_status = RunStatus.TIMED_OUT
+                timeout_reason = timeout_reason or str(exc)
+            else:
+                final_status = RunStatus.FAILED
+            error_summary = str(exc)
         except AIError as exc:
             final_status = RunStatus.FAILED
             error_summary = str(exc)
@@ -645,9 +887,28 @@ class TaskGuidedAgent:
             if final_status == RunStatus.CANCELLED:
                 goal_verified = False
                 completion_summary = "Run cancelled by user or caller."
+            if timeout_reason:
+                self.reporter.emit_event(
+                    EventType.LOG_EMITTED,
+                    f"Timeout reason: {timeout_reason} (preserved {steps_executed} steps).",
+                    payload={
+                        "timeout_reason": timeout_reason,
+                        "steps_preserved": steps_executed,
+                        "total_retries": total_retries,
+                        "recovery_duration_ms": round(total_recovery_duration_ms, 2),
+                    },
+                    terminal_tag="TIMEOUT",
+                )
             if hasattr(self.reporter.record, "model_extra") and isinstance(self.reporter.record.model_extra, dict):
                 self.reporter.record.model_extra["navigation_attempts"] = navigation_attempts
                 self.reporter.record.model_extra["visited_urls"] = visited_urls
+                self.reporter.record.model_extra["execution_metrics"] = {
+                    "total_retries": total_retries,
+                    "recovery_duration_ms": round(total_recovery_duration_ms, 2),
+                    "timeout_reason": timeout_reason,
+                    "invalid_selectors_count": len(invalid_selectors),
+                    "steps_preserved": steps_executed,
+                }
                 if approvals_log:
                     self.reporter.record.model_extra["approvals"] = approvals_log
             self.engine.close(keep_open=keep_open, run_status=final_status, error_summary=error_summary)

@@ -32,9 +32,17 @@ describe('Dashboard Layout & Overview UI', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => mockOverview,
+      vi.fn().mockImplementation((url: string) => {
+        if (url.startsWith('/api/runs')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ items: mockOverview.recent_executions, total: 1 }),
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => mockOverview,
+        })
       }),
     )
   })
@@ -54,5 +62,8 @@ describe('Dashboard Layout & Overview UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Test History' }))
     expect(screen.getByText(/history/i, { selector: 'h1' })).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByText('browser_20261203_01')).toBeInTheDocument()
+    })
   })
 })

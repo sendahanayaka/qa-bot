@@ -747,6 +747,36 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                     _walk(child, depth + 1)
 
         _walk(win, 1)
+        if not matches and (control_type or role) and (name or automation_id):
+            # Refresh/fallback: if strict control_type/role missed after a UI transition, try matching by name/automation_id alone
+            relaxed_matches: List[Tuple[Any, DesktopControl]] = []
+            visited = 0
+
+            def _walk_relaxed(node: Any, depth: int) -> None:
+                nonlocal visited
+                if depth > max_depth or len(relaxed_matches) >= 10 or visited >= max_visited:
+                    return
+                try:
+                    children = node.children()
+                except Exception:
+                    return
+                for child in children:
+                    if visited >= max_visited or len(relaxed_matches) >= 10:
+                        break
+                    visited += 1
+                    ctrl_model = self._wrapper_to_control(child, depth=depth)
+                    if ctrl_model.matches(name=name, automation_id=automation_id):
+                        relaxed_matches.append((child, ctrl_model))
+                    if depth < max_depth:
+                        _walk_relaxed(child, depth + 1)
+
+            _walk_relaxed(win, 1)
+            visible_relaxed = [m for m in relaxed_matches if m[1].visible and m[1].enabled]
+            if len(visible_relaxed) == 1:
+                matches = visible_relaxed
+            elif len(relaxed_matches) == 1:
+                matches = relaxed_matches
+
         if not matches:
             raise ControlNotFoundError(
                 f"No UI Automation control found matching name={name!r}, automation_id={automation_id!r}, control_type={control_type!r}."
@@ -784,6 +814,74 @@ class WindowsDesktopEngine(DesktopEngineInterface):
             if c.matches(name=name, automation_id=automation_id, control_type=control_type, role=role)
         ]
 
+    def _snapshot_click_state(self, handle: int) -> Dict[str, Any]:
+        """Capture window controls, title, foreground HWND, and visible top-level windows for click verification."""
+        top_windows: set[tuple[int, str]] = set()
+        try:
+            top_windows = {(w.handle, w.title) for w in self.list_windows(visible_only=True)}
+        except Exception:
+            pass
+        fg_hwnd: Optional[int] = None
+        if sys.platform == "win32":
+            try:
+                fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow())  # type: ignore[attr-defined]
+            except Exception:
+                fg_hwnd = None
+        try:
+            snap = self.inspect_window(handle=handle, max_depth=6, max_controls=120)
+            sig = [
+                (c.control_type, c.name, c.value, c.has_keyboard_focus, c.depth)
+                for c in snap.controls[:40]
+            ]
+            return {
+                "window_closed": False,
+                "title": snap.window.title,
+                "count": len(snap.controls),
+                "sig": sig,
+                "controls": snap.controls,
+                "top_windows": top_windows,
+                "fg_hwnd": fg_hwnd,
+            }
+        except WindowNotFoundError:
+            return {
+                "window_closed": True,
+                "title": None,
+                "count": 0,
+                "sig": [],
+                "controls": [],
+                "top_windows": top_windows,
+                "fg_hwnd": fg_hwnd,
+            }
+
+    @staticmethod
+    def _has_click_state_changed(
+        before: Dict[str, Any],
+        after: Dict[str, Any],
+        target_ctrl: DesktopControl,
+    ) -> bool:
+        if after["window_closed"] != before["window_closed"]:
+            return True
+        if after["title"] != before["title"]:
+            return True
+        if after["count"] != before["count"] or after["sig"] != before["sig"]:
+            return True
+        if after["top_windows"] and before["top_windows"] and after["top_windows"] != before["top_windows"]:
+            return True
+        if after["fg_hwnd"] and before["fg_hwnd"] and after["fg_hwnd"] != before["fg_hwnd"]:
+            return True
+        if target_ctrl.name and before["controls"] and not after["window_closed"]:
+            still_present = any(
+                c.matches(
+                    name=target_ctrl.name,
+                    automation_id=target_ctrl.automation_id,
+                    control_type=target_ctrl.control_type,
+                )
+                for c in after["controls"]
+            )
+            if not still_present:
+                return True
+        return False
+
     def click(self, target: DesktopTargetSpec, double_click: bool = False) -> DesktopActionResult:
         t0 = time.monotonic()
         action_name = "double_click" if double_click else "click"
@@ -801,7 +899,7 @@ class WindowsDesktopEngine(DesktopEngineInterface):
             if not ctrl_model.enabled:
                 raise DesktopError(f"Control '{ctrl_model.name or ctrl_model.control_type}' is disabled.")
 
-            before_snap = self.inspect_window(handle=win_info.handle, max_depth=3, max_controls=60)
+            before_state = self._snapshot_click_state(win_info.handle)
             if double_click and hasattr(ctrl, "double_click_input"):
                 ctrl.double_click_input()
             elif hasattr(ctrl, "invoke") and not double_click and ctrl_model.control_type in ("Button", "MenuItem"):
@@ -813,21 +911,38 @@ class WindowsDesktopEngine(DesktopEngineInterface):
                 ctrl.click_input()
 
             time.sleep(max(0.05, self.config.action_delay_ms / 1000.0))
-            after_snap = self.inspect_window(handle=win_info.handle, max_depth=3, max_controls=60)
-            changed = (
-                len(after_snap.controls) != len(before_snap.controls)
-                or after_snap.window.title != before_snap.window.title
-                or [(c.name, c.value, c.has_keyboard_focus) for c in after_snap.controls[:20]]
-                != [(c.name, c.value, c.has_keyboard_focus) for c in before_snap.controls[:20]]
-            )
+            after_state = self._snapshot_click_state(win_info.handle)
+            changed = self._has_click_state_changed(before_state, after_state, ctrl_model)
+            if not changed:
+                settle_deadline = time.monotonic() + 0.6
+                while time.monotonic() < settle_deadline:
+                    time.sleep(0.15)
+                    after_state = self._snapshot_click_state(win_info.handle)
+                    changed = self._has_click_state_changed(before_state, after_state, ctrl_model)
+                    if changed:
+                        break
+
+            result_title = after_state["title"] or win_info.title
+            result_handle = win_info.handle
+            new_windows = after_state["top_windows"] - before_state["top_windows"]
+            if new_windows:
+                fg = after_state["fg_hwnd"]
+                fg_match = next((w for w in new_windows if w[0] == fg), None)
+                chosen = fg_match or next(iter(new_windows))
+                result_handle, result_title = chosen
+                self._active_window_handle = result_handle
+                self._active_window_title = result_title
+            elif after_state["title"] and after_state["title"] != win_info.title:
+                self._active_window_title = after_state["title"]
+
             res = DesktopActionResult(
                 action=action_name,
                 engine=EngineType.WINDOWS_DESKTOP,
                 target_method="semantic_uia",
                 dispatched=True,
                 executed=True,
-                window_title=win_info.title,
-                window_handle=win_info.handle,
+                window_title=result_title,
+                window_handle=result_handle,
                 control=ctrl_model,
                 verification_status=VerificationStatus.VERIFIED if changed else VerificationStatus.UNCERTAIN,
                 verification_notes=(
